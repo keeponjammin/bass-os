@@ -1,0 +1,31 @@
+#!/bin/sh
+# For a frontend that offers the choice itself:
+#   bassos-frontend list       "KEY<tab>NAME" for each on the card
+#   bassos-frontend current    the KEY of the one that runs
+#   bassos-frontend set KEY    start that one from now on
+#   bassos-frontend menu       show the menu at the next start
+. "${BASSOS_SHARE:-/usr/share/bassos}/lib.sh"
+. "${BASSOS_SHARE:-/usr/share/bassos}/frontends.sh"
+card_root
+
+each() {
+	for d in "$CARD_ROOT" "$CARD_ROOT"/Frontends/*; do
+		! frontend_about "$d" || "$1"
+	done
+}
+show() { printf '%s\t%s\n' "$KEY" "$NAME"; count=$((count + 1)); }
+find_it() { [ "$KEY" != "$want" ] || found=1; count=$((count + 1)); }
+count=0
+
+case "$1:$#" in
+list:1) each show ;;
+current:1) cat "$RUNNING" 2>/dev/null ;;
+set:2)
+	want=$2 found=
+	each find_it
+	[ -n "$found" ] || { echo "bassos-frontend: no frontend '$want' on the card" >&2; exit 1; }
+	printf '%s\n%s\n' "$want" "$count" > "$CHOICE" && sync -f "$CHOICE" 2>/dev/null
+	;;
+menu:1) : > "$ASKED" ;;
+*) echo "usage: bassos-frontend list | current | set KEY | menu" >&2; exit 2 ;;
+esac

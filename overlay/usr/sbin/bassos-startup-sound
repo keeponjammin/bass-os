@@ -1,0 +1,10 @@
+#!/bin/sh
+# Plays startup_sound.wav from the card, once a boot.
+card=/mnt/sdcard
+[ ! -d /run/bassos-card ] || card=/run/bassos-card
+WAV="${BASSOS_SOUND:-$card/startup_sound.wav}"
+ONCE="${BASSOS_SOUND_ONCE:-/run/bassos-startup-sound}"
+[ -s "$WAV" ] || exit 0
+mkdir "$ONCE" 2>/dev/null || exit 0
+amixer -q cset name='Playback Path' SPK 2>/dev/null
+exec timeout 30 aplay -q "$WAV"

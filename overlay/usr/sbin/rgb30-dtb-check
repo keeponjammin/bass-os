@@ -1,0 +1,52 @@
+#!/bin/sh
+# The two revisions of the RGB30 have another CPU voltage regulator, and U-Boot
+# cannot tell them apart. When it does not show up under this device tree, this
+# puts the other one in place and restarts, once.
+
+BOOTFS="${BASSOS_DISK:-/dev/mmcblk1}p3"
+MARK=/data/rgb30-dtb-switched
+. /usr/share/bassos/slots.sh
+SLOT="$(active_slot)"
+
+has_vdd_cpu() {
+	for r in /sys/class/regulator/regulator.*; do
+		[ -r "$r/name" ] || continue
+		read -r name < "$r/name" 2>/dev/null || continue
+		[ "$name" = vdd_cpu ] && return 0
+	done
+	return 1
+}
+
+n=0
+while ! has_vdd_cpu; do
+	[ "$n" -lt 20 ] || break
+	sleep 0.25 2>/dev/null || sleep 1
+	n=$((n + 1))
+done
+if has_vdd_cpu; then
+	rm -f "$MARK" 2>/dev/null
+	exit 0
+fi
+if [ -e "$MARK" ]; then
+	echo 'bassos: rgb30: neither device tree brings up vdd_cpu; leaving it' > /dev/kmsg
+	exit 0
+fi
+
+dir=/run/bootfs
+mkdir -p "$dir"
+mount -t vfat -o rw "$BOOTFS" "$dir" 2>/dev/null || exit 0
+live="$dir/$SLOT/rk3566-rgb30.dtb"
+if cmp -s "$live" "$dir/$SLOT/rk3566-rgb30-v1.dtb"; then
+	other=v2
+else
+	other=v1
+fi
+if cp "$dir/$SLOT/rk3566-rgb30-$other.dtb" "$live.new" && mv "$live.new" "$live"; then
+	: > "$MARK"
+	sync
+	umount "$dir"
+	echo "bassos: rgb30: no vdd_cpu with this device tree; switching to $other and restarting" > /dev/kmsg
+	reboot
+	exit 0
+fi
+umount "$dir" 2>/dev/null

@@ -1,0 +1,3 @@
+# The RGB30's own buttons and sticks for SDL2 (SDL_GAMECONTROLLERCONFIG_FILE).
+# A is the button on the right and B the one below it, as printed on them.
+19009b4d4b4800000111000000010000,RGB30,a:b1,b:b0,x:b2,y:b3,back:b8,start:b9,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b11,rightstick:b12,guide:b10,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,

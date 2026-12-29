@@ -1,0 +1,123 @@
+#!/bin/sh
+# adb over the USB-C port. /data/no-adb turns it off.
+#   usb-gadget-adb setup        make the gadget and start adbd
+#   usb-gadget-adb run          the same, then keep it working
+#   usb-gadget-adb watch-once   one look of that, for the tests
+
+SYS="${BASSOS_SYS_ROOT:-/sys}"
+FFS_DIR="${BASSOS_FFS_DIR:-/dev/usb-ffs/adb}"
+ADBD="${BASSOS_ADBD:-/usr/sbin/adbd}"
+
+cfs="$SYS/kernel/config"
+g="$cfs/usb_gadget/g1"
+# A test's tree is only files.
+fake="${BASSOS_SYS_ROOT:+yes}"
+
+adb_off() {
+	[ -e /data/no-adb ] || [ -n "${BASSOS_DISABLE_ADB:-}" ]
+}
+
+controller() {
+	for c in "$SYS/class/udc"/*; do
+		[ ! -e "$c" ] || { echo "${c##*/}"; return 0; }
+	done
+	return 1
+}
+
+# The kernel unbinds the gadget when the cable goes out.
+bound() {
+	cur=
+	[ ! -r "$g/UDC" ] || IFS= read -r cur < "$g/UDC"
+	[ -n "$cur" ]
+}
+
+nap() {
+	sleep .25 2>/dev/null || sleep 1
+}
+
+mount_once() { # type source target
+	grep -q " $3 $1 " /proc/mounts 2>/dev/null || mount -t "$1" "$2" "$3" 2>/dev/null
+}
+
+setup() {
+	! adb_off || return 0
+	[ ! -d "$g" ] || ! bound || return 0
+
+	tries=20
+	until udc="$(controller)"; do
+		tries=$((tries - 1))
+		[ "$tries" -gt 0 ] || return 0
+		nap
+	done
+
+	[ -n "$fake" ] || mount_once configfs none "$cfs"
+	[ -d "$cfs/usb_gadget" ] || return 0
+
+	mkdir -p "$g" 2>/dev/null || return 0
+	echo 0x18d1 > "$g/idVendor" 2>/dev/null
+	echo 0x4e42 > "$g/idProduct" 2>/dev/null
+
+	sn=
+	for arg in $(cat /proc/cmdline 2>/dev/null); do
+		case "$arg" in androidboot.serialno=*) sn="${arg#*=}" ;; esac
+	done
+	[ -n "$sn" ] || [ ! -s /run/machine-id ] || IFS= read -r sn < /run/machine-id
+	: "${sn:=bassos}"
+
+	BASSOS_MODEL=RGB30
+	[ ! -r /etc/bassos-release ] || . /etc/bassos-release 2>/dev/null
+
+	str="$g/strings/0x409"
+	mkdir -p "$str" "$g/configs/c.1/strings/0x409" "$g/functions/ffs.adb" 2>/dev/null
+	echo "$sn" > "$str/serialnumber" 2>/dev/null
+	echo "Bass OS" > "$str/manufacturer" 2>/dev/null
+	echo "${BASSOS_MODEL:-RGB30}" > "$str/product" 2>/dev/null
+	echo adb > "$g/configs/c.1/strings/0x409/configuration" 2>/dev/null
+	[ -e "$g/configs/c.1/ffs.adb" ] || ln -s "$g/functions/ffs.adb" "$g/configs/c.1/ffs.adb" 2>/dev/null
+
+	[ -d "$FFS_DIR" ] || mkdir -p "$FFS_DIR" 2>/dev/null
+	if [ -z "$fake" ]; then
+		mount_once functionfs adb "$FFS_DIR"
+		ip link set lo up 2>/dev/null
+		pidof adbd >/dev/null 2>&1 || { "$ADBD" >/dev/null 2>&1 & }
+	fi
+
+	tries=40
+	while [ "$tries" -gt 0 ]; do
+		{ echo "$udc" > "$g/UDC"; } 2>/dev/null && bound && break
+		tries=$((tries - 1))
+		nap
+	done
+}
+
+adbd_pid=
+watch_once() {
+	! adb_off || return 1
+	[ -d "$g/functions/ffs.adb" ] || return 1
+	if [ -z "$fake" ] && ! { [ -n "$adbd_pid" ] && [ -d "/proc/$adbd_pid" ]; }; then
+		set -- $(pidof adbd 2>/dev/null)
+		adbd_pid="${1:-}"
+		if [ -z "$adbd_pid" ]; then
+			"$ADBD" >/dev/null 2>&1 &
+			adbd_pid=$!
+		fi
+	fi
+	bound || { udc="$(controller)" && { echo "$udc" > "$g/UDC"; } 2>/dev/null; }
+	return 0
+}
+
+cmd="${1:-setup}"
+case $cmd in
+setup) setup ;;
+run)
+	RUNS="${BASSOS_ADB_RUNS:-/run/usb-gadget-adb.pid}"
+	pid=
+	[ ! -s "$RUNS" ] || read -r pid < "$RUNS"
+	[ -z "$pid" ] || [ ! -d "/proc/$pid" ] || exit 0
+	echo $$ > "$RUNS"
+	setup
+	while watch_once; do sleep 2; done
+	;;
+watch-once) watch_once; exit ;;
+esac
+exit 0

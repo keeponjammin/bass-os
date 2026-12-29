@@ -1,0 +1,14 @@
+#!/bin/sh
+# SSH and SFTP over Wi-Fi, adb over USB. Without a password in bassos.conf root is
+# locked and SSH lets nobody in.
+KEYS=/data/dropbear
+mkdir -p "$KEYS"
+keys=
+for type in ed25519 rsa; do
+	key="$KEYS/dropbear_${type}_host_key"
+	[ -s "$key" ] || dropbearkey -t "$type" -f "$key" >/dev/null 2>&1
+	keys="$keys -r $key"
+done
+# shellcheck disable=SC2086
+dropbear $keys -B 2>/dev/null
+[ ! -x /usr/sbin/usb-gadget-adb ] || /usr/sbin/usb-gadget-adb run &

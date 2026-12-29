@@ -1,0 +1,222 @@
+#!/bin/sh
+# Starts the frontend, and starts it again when it ends (inittab).
+read -r t_front _ < /proc/uptime
+
+if [ -r /etc/bassos-release ]; then
+	set -a
+	. /etc/bassos-release
+	set +a
+fi
+
+. /usr/share/bassos/lib.sh
+. /usr/share/bassos/frontends.sh
+SD=$SDCARD
+log_card
+frontend_count_ends "$t_front"
+
+battery() {
+	percent= volts= cable=
+	for f in "${BASSOS_SYS:-/sys}"/class/power_supply/*/capacity; do
+		{ read -r percent < "$f"; } 2>/dev/null
+	done
+	{ read -r volts < "${BASSOS_SYS:-/sys}/class/power_supply/battery/voltage_now"; } 2>/dev/null
+	for f in "${BASSOS_SYS:-/sys}"/class/power_supply/*/online; do
+		online=
+		{ read -r online < "$f"; } 2>/dev/null
+		case "$online" in '' | 0) ;; *) cable=", on the cable" ;; esac
+	done
+	case "$volts" in
+	'' | *[!0-9]*) volts= ;;
+	*) volts=", $((volts / 1000)) mV" ;;
+	esac
+	printf '%s%%%s%s' "${percent:-?}" "$volts" "$cable"
+}
+
+# The charging screen: rcS makes this mark when the cable switched the RGB30 on,
+# bassos-off when a frontend switched it off.
+CHARGING=/run/bassos-charging
+charged=
+if [ -e "$CHARGING" ]; then
+	log "Charging screen: battery $(battery)"
+	/usr/sbin/bassos-boost off
+	/usr/bin/bassos-charge wait
+	charged=$?
+	if [ "$charged" = 3 ]; then
+		log "The cable is out: switching off, battery $(battery)"
+		/sbin/poweroff
+		sleep 60
+		exit 0
+	fi
+	log "Charging screen ended ($charged): starting, battery $(battery)"
+	/usr/sbin/bassos-boost on
+	/usr/bin/bassos-splash --logo </dev/null >/dev/null 2>&1 &
+	/usr/sbin/bassos-startup-sound </dev/null >/run/startup-sound.log 2>&1 &
+	rm -f "$CHARGING"
+	QUICK_ENDS=0
+	[ ! -s /run/boot-frontend-exec ] || (sleep 5; /usr/sbin/bassos-boost off) </dev/null >/dev/null 2>&1 &
+fi
+
+# 4.07 or 12.345, to hundredths.
+seconds() {
+	case "$1" in
+	*.*) int=${1%%.*} frac=${1#*.} ;;
+	*) int=$1 frac= ;;
+	esac
+	frac=${frac}000
+	while [ "${#frac}" -gt 3 ]; do frac=${frac%?}; done
+	ms=$(( ${int:-0} * 1000 + 1$frac - 1000 ))
+	hundredths=$(( (ms + 5) / 10 ))
+	printf '%d.%02d' $((hundredths / 100)) $((hundredths % 100))
+}
+
+card_work() {
+	card_disk=${BASSOS_DISK:-/dev/mmcblk1}
+	{ read -r _ _ card_sectors _ _ _ _ _ _ card_busy _ < "${BASSOS_SYS:-/sys}/block/${card_disk#/dev/}/stat"; } 2>/dev/null || return 0
+	case "$card_sectors$card_busy" in '' | *[!0-9]*) return 0 ;; esac
+	printf '%d.%d MB read, busy %d.%02d s' $((card_sectors / 2048)) $((card_sectors % 2048 * 10 / 2048)) \
+		$((card_busy / 1000)) $((card_busy % 1000 / 10))
+}
+
+# For the log: where the time of this start went, in seconds since the kernel.
+timeline() {
+	t_rcs= t_card= t_rcs_done=
+	while IFS='=' read -r key value; do
+		case "$key" in
+		rcs) t_rcs=$value ;;
+		card) t_card=$value ;;
+		rcs_done) t_rcs_done=$value ;;
+		esac
+	done < /run/boot-timeline 2>/dev/null
+	card="$(card_work)"
+	log "Timeline: rcS started ${t_rcs:-?}, games partition ${t_card:-not mounted}, rcS done ${t_rcs_done:-?}, frontend-session ${t_front:-?}, frontend started $1${card:+, card $card}"
+}
+
+kernel_timeline() {
+	dmesg 2>/dev/null | awk '
+		function t(s) { s = $0; sub(/^\[ */, "", s); sub(/\].*/, "", s); return s }
+		/mmcblk1: p[0-9]/ && card == "" { card = t() }
+		/VFS: Mounted root/ && root == "" { root = t(); mode = /readonly/ ? "read-only" : "read-write" }
+		/Run \/init as init process/ && init == "" { init = t() }
+		END { printf "card found %s, root mounted %s (%s), /init started %s", card, root, mode, init }'
+}
+
+# A slow card may come late.
+card="${BASSOS_CARD:-/dev/mmcblk1p6}"
+waited=0
+until mounted "$SD"; do
+	if [ "$waited" = 15 ]; then
+		log "no games partition mounted after ${waited}s"
+		pill -1 "CARD NOT READABLE"
+		sleep 5
+		exit 1
+	fi
+	[ ! -b "$card" ] \
+		|| mount -t vfat -o rw,noatime,utf8,iocharset=iso8859-1,shortname=mixed "$card" "$SD" 2>/dev/null \
+		|| mount -t auto -o noatime "$card" "$SD" 2>/dev/null
+	mounted "$SD" && break
+	sleep 1
+	waited=$((waited + 1))
+done
+card_keep
+log_card
+log_move_early
+
+set --
+for d in "$CARD_ROOT" "$CARD_ROOT"/Frontends/*; do
+	! frontend_about "$d" || set -- "$@" "$KEY" "$NAME"
+done
+if [ "$#" = 0 ]; then
+	log "no frontend on the card"
+	pill -1 "NO FRONTEND ON THE CARD"
+	sleep 5
+	exit 1
+fi
+running=
+[ ! -f "$RUNNING" ] || read -r running < "$RUNNING"
+look=
+[ -n "$running" ] && [ -z "$charged" ] || look=1
+frontend_pick "$look" "$@" || {
+	log "Switched off from the frontend menu"
+	/usr/sbin/bassos-off
+	[ -e "$CHARGING" ] || sleep 60
+	exit 0
+}
+# To another frontend only by a restart: the first may have left anything behind.
+if [ -n "$running" ] && [ "$PICK" != "$running" ]; then
+	log "From frontend $running to $PICK: restarting"
+	sync
+	/sbin/reboot
+	sleep 60
+	exit 0
+fi
+if [ "$PICK" = . ]; then
+	frontend_about "$CARD_ROOT"
+else
+	frontend_about "$CARD_ROOT/Frontends/$PICK"
+	if [ -z "$running" ] && ! mount -o bind "$CARD_ROOT/Frontends/$PICK" "$SD"; then
+		log "could not mount Frontends/$PICK over the card"
+		pill -1 "FRONTEND NOT READABLE"
+		sleep 5
+		exit 1
+	fi
+	log "Frontend: $NAME, from Frontends/$PICK"
+fi
+printf '%s\n' "$PICK" > "$RUNNING"
+[ ! -e /run/bassos-ready ] || rm -f /run/bassos-ready
+export BASSOS_FRONTEND_ROOT="$SD" BASSOS_CARD_ROOT="$CARD_ROOT" BASSOS_FRONTEND="$NAME"
+cd "$SD" || exit 1
+
+gpu_cs=0
+until [ -e /dev/mali0 ] || [ "$gpu_cs" -ge 300 ]; do
+	sleep 0.01 2>/dev/null || sleep 1
+	gpu_cs=$((gpu_cs + 1))
+done
+gpu_wait=
+[ "$gpu_cs" = 0 ] || gpu_wait=", after $(printf '%d.%02d' $((gpu_cs / 100)) $((gpu_cs % 100))) s waiting for the GPU"
+
+if [ -s /run/boot-frontend-exec ]; then
+	log "The frontend started again$gpu_wait"
+else
+	boot_uptime=
+	read -r boot_uptime _ < /proc/uptime
+	if [ -n "$boot_uptime" ]; then
+		printf '%s\n' "$boot_uptime" > /run/boot-frontend-exec 2>/dev/null || :
+		if [ -z "$charged" ]; then
+			log "Startup: $(seconds "$boot_uptime") s Linux to the frontend$gpu_wait"
+			timeline "$boot_uptime"
+		else
+			log "Started from the charging screen after $(seconds "$boot_uptime") s$gpu_wait"
+		fi
+		( (
+			sleep 5
+			started_by=
+			{ read -r started_by < /run/bassos-started-by; } 2>/dev/null
+			log "Power: switched on by ${started_by:-?}, battery $(battery)"
+			card="$(card_work)"
+			[ -z "$card" ] || log "Card five seconds on: $card"
+			before=
+			[ -n "$charged" ] || before="$(bassos-boottime "$boot_uptime" 2>/dev/null)"
+			[ -z "$before" ] || log "From power-on: $before"
+			log "Kernel: $(kernel_timeline)"
+			log "Kernel command line: $(cat /proc/cmdline)"
+		) </dev/null >/dev/null 2>&1 & )
+	fi
+fi
+
+# An update is on trial until a frontend has run for ten seconds, and has shown its
+# first picture if it says when. $$ becomes the frontend at the exec below.
+if [ -f /data/update/state ]; then
+	( (
+		sleep 10
+		n=0
+		while [ "$READY" = signal ] && [ ! -e /run/bassos-ready ] && [ "$n" -lt 50 ]; do
+			sleep 1
+			n=$((n + 1))
+		done
+		[ "$n" = 50 ] || [ ! -d "/proc/$$" ] || /usr/sbin/bassos-update confirm
+	) </dev/null >/dev/null 2>&1 & )
+fi
+
+read -r now _ < /proc/uptime
+frontend_starts_now "$now"
+exec /bin/sh "$SD/System/launch_frontend.sh" > /tmp/frontend.log 2>&1

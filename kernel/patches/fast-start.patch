@@ -1,0 +1,207 @@
+diff --git a/crypto/jitterentropy-kcapi.c b/crypto/jitterentropy-kcapi.c
+index e8a4165..1627356 100644
+--- a/crypto/jitterentropy-kcapi.c
++++ b/crypto/jitterentropy-kcapi.c
+@@ -38,6 +38,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/async.h>
+ #include <linux/module.h>
+ #include <linux/slab.h>
+ #include <linux/fips.h>
+@@ -214,7 +215,18 @@ static void __exit jent_mod_exit(void)
+ 	crypto_unregister_rng(&jent_alg);
+ }
+ 
+-module_init(jent_mod_init);
++/* Its self-test takes 23 ms: beside the rest of the start, not in its way. */
++static void __init jent_mod_init_async(void *unused, async_cookie_t cookie)
++{
++	jent_mod_init();
++}
++
++static int __init jent_mod_init_start(void)
++{
++	async_schedule(jent_mod_init_async, NULL);
++	return 0;
++}
++module_init(jent_mod_init_start);
+ module_exit(jent_mod_exit);
+ 
+ MODULE_LICENSE("Dual BSD/GPL");
+diff --git a/drivers/clk/clk.c b/drivers/clk/clk.c
+index 7ef3e76..0282ac3 100644
+--- a/drivers/clk/clk.c
++++ b/drivers/clk/clk.c
+@@ -6,6 +6,7 @@
+  * Standard functionality for the common clock API.  See Documentation/driver-api/clk.rst
+  */
+ 
++#include <linux/async.h>
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
+ #include <linux/clk/clk-conf.h>
+@@ -3565,7 +3566,18 @@ static int __init clk_debug_init(void)
+ 
+ 	return 0;
+ }
+-late_initcall(clk_debug_init);
++/* 15 ms of debugfs files: beside the rest of the start, not in its way. */
++static void __init clk_debug_init_async(void *unused, async_cookie_t cookie)
++{
++	clk_debug_init();
++}
++
++static int __init clk_debug_init_start(void)
++{
++	async_schedule(clk_debug_init_async, NULL);
++	return 0;
++}
++late_initcall(clk_debug_init_start);
+ #else
+ static inline void clk_debug_register(struct clk_core *core) { }
+ static inline void clk_debug_unregister(struct clk_core *core)
+diff --git a/drivers/mmc/host/dw_mmc-rockchip.c b/drivers/mmc/host/dw_mmc-rockchip.c
+index 4f2fec4..c3497ae 100644
+--- a/drivers/mmc/host/dw_mmc-rockchip.c
++++ b/drivers/mmc/host/dw_mmc-rockchip.c
+@@ -37,6 +37,7 @@ struct dw_mci_rockchip_priv_data {
+ 	bool			use_v2_tuning;
+ 	int			usrid;
+ 	int			last_degree;
++	int			given_phase;
+ 	u32			f_min;
+ };
+ 
+@@ -352,6 +353,25 @@ static int dw_mci_rk3288_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
+ 		return -EIO;
+ 	}
+ 
++	/*
++	 * U-Boot read this card at this speed and passes the phase it found.
++	 * Take it when eight tuning blocks in a row are good; any later tuning
++	 * searches as always.
++	 */
++	if (priv->given_phase >= 0 && priv->usrid != USRID_INTER_PHASE) {
++		int phase = priv->given_phase % 360;
++
++		priv->given_phase = -1;
++		clk_set_phase(priv->sample_clk, phase);
++		for (i = 0; i < 8; i++)
++			if (mmc_send_tuning(mmc, opcode, NULL))
++				break;
++		if (i == 8) {
++			dev_info(host->dev, "Phase %d from U-Boot is good\n", phase);
++			return 0;
++		}
++	}
++
+ 	if (priv->use_v2_tuning) {
+ 		if (!dw_mci_v2_execute_tuning(slot, opcode))
+ 			return 0;
+@@ -520,6 +540,9 @@ static int dw_mci_rk3288_parse_dt(struct dw_mci *host)
+ 					&priv->default_sample_phase))
+ 		priv->default_sample_phase = 0;
+ 
++	if (of_property_read_u32(np, "bassos,sample-phase", &priv->given_phase))
++		priv->given_phase = -1;
++
+ 	if (of_property_read_bool(np, "rockchip,use-v2-tuning"))
+ 		priv->use_v2_tuning = true;
+ 
+diff --git a/drivers/power/supply/rk817_battery.c b/drivers/power/supply/rk817_battery.c
+index f41e710..d8c99b9 100644
+--- a/drivers/power/supply/rk817_battery.c
++++ b/drivers/power/supply/rk817_battery.c
+@@ -3410,6 +3410,7 @@ static struct platform_driver rk817_battery_driver = {
+ 	.shutdown = rk817_battery_shutdown,
+ 	.driver = {
+ 		.name = "rk817-battery",
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 		.pm = &rk817_bat_pm_ops,
+ 		.of_match_table = of_match_ptr(rk817_bat_of_match),
+ 	},
+diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_charger.c
+index 9ef64be..afa4297 100644
+--- a/drivers/power/supply/rk817_charger.c
++++ b/drivers/power/supply/rk817_charger.c
+@@ -1834,6 +1834,7 @@ static struct platform_driver rk817_charge_driver = {
+ 	.shutdown = rk817_charger_shutdown,
+ 	.driver = {
+ 		.name = "rk817-charger",
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 		.pm = &rk817_charge_pm_ops,
+ 		.of_match_table = of_match_ptr(rk817_charge_of_match),
+ 	},
+diff --git a/drivers/usb/host/ehci-platform.c b/drivers/usb/host/ehci-platform.c
+index b5e4e96..0d2eda2 100644
+--- a/drivers/usb/host/ehci-platform.c
++++ b/drivers/usb/host/ehci-platform.c
+@@ -592,6 +592,7 @@ static struct platform_driver ehci_platform_driver = {
+ 	.shutdown	= usb_hcd_platform_shutdown,
+ 	.driver		= {
+ 		.name	= "ehci-platform",
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 		.pm	= pm_ptr(&ehci_platform_pm_ops),
+ 		.of_match_table = vt8500_ehci_ids,
+ 		.acpi_match_table = ACPI_PTR(ehci_acpi_match),
+diff --git a/drivers/usb/host/ohci-platform.c b/drivers/usb/host/ohci-platform.c
+index aa9bc2e..86527a8 100644
+--- a/drivers/usb/host/ohci-platform.c
++++ b/drivers/usb/host/ohci-platform.c
+@@ -336,6 +336,7 @@ static struct platform_driver ohci_platform_driver = {
+ 	.shutdown	= usb_hcd_platform_shutdown,
+ 	.driver		= {
+ 		.name	= "ohci-platform",
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 		.pm	= &ohci_platform_pm_ops,
+ 		.of_match_table = ohci_platform_ids,
+ 	}
+diff --git a/kernel/trace/trace.c b/kernel/trace/trace.c
+index 3889636..b3f342e 100644
+--- a/kernel/trace/trace.c
++++ b/kernel/trace/trace.c
+@@ -13,6 +13,7 @@
+  *  Copyright (C) 2004 Nadia Yvette Chambers
+  */
+ #include <linux/ring_buffer.h>
++#include <linux/async.h>
+ #include <generated/utsrelease.h>
+ #include <linux/stacktrace.h>
+ #include <linux/writeback.h>
+@@ -9273,16 +9274,9 @@ static struct notifier_block trace_module_nb = {
+ };
+ #endif /* CONFIG_MODULES */
+ 
+-static __init int tracer_init_tracefs(void)
++/* Thousands of files, 28 ms: beside the rest of the start, not in its way. */
++static __init void tracer_init_tracefs_async(void *unused, async_cookie_t cookie)
+ {
+-	int ret;
+-
+-	trace_access_lock_init();
+-
+-	ret = tracing_init_dentry();
+-	if (ret)
+-		return 0;
+-
+ 	event_trace_init();
+ 
+ 	init_tracer_tracefs(&global_trace, NULL);
+@@ -9319,6 +9313,15 @@ static __init int tracer_init_tracefs(void)
+ 	create_trace_instances(NULL);
+ 
+ 	update_tracer_options(&global_trace);
++}
++
++static __init int tracer_init_tracefs(void)
++{
++	trace_access_lock_init();
++
++	/* The directory itself first: other initcalls put files in it. */
++	if (!tracing_init_dentry())
++		async_schedule(tracer_init_tracefs_async, NULL);
+ 
+ 	return 0;
+ }

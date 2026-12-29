@@ -1,0 +1,1142 @@
+What Bass OS changes in dArkOS's U-Boot, all of it to start sooner:
+
+- Only the devices that are used, and straight to extlinux.conf on the third partition.
+- The card in SDR104 at 150 MHz. A flag in a register that outlives a reset says that this was
+  tried and did not get as far as Linux; the next start then keeps to 50 MHz.
+- The processor at 1416 MHz, with its voltage set first: after a restart that is still the one
+  Linux chose last.
+- CRC-32 with the processor's own instructions and LZ4 without calls to memcpy.
+- When each step ran and how the card is sampled, handed to Linux in the device tree.
+
+diff --git a/arch/arm/dts/rk3568-evb.dts b/arch/arm/dts/rk3568-evb.dts
+index 950bc3a..dc49f7b 100644
+--- a/arch/arm/dts/rk3568-evb.dts
++++ b/arch/arm/dts/rk3568-evb.dts
+@@ -13,21 +13,6 @@
+ 	model = "Rockchip RK3568 Evaluation Board";
+ 	compatible = "rockchip,rk3568-evb", "rockchip,rk3568";
+ 
+-	adc-keys {
+-		compatible = "adc-keys";
+-		io-channels = <&saradc 0>;
+-		io-channel-names = "buttons";
+-		keyup-threshold-microvolt = <1800000>;
+-		u-boot,dm-spl;
+-		status = "okay";
+-
+-		volumeup-key {
+-			u-boot,dm-spl;
+-			linux,code = <KEY_VOLUMEUP>;
+-			label = "volume up";
+-			press-threshold-microvolt = <9>;
+-		};
+-	};
+ 	leds: gpio-leds {
+ 		compatible = "gpio-leds";
+ 		pinctrl-names = "default";
+@@ -55,77 +40,6 @@
+ 	};
+ };
+ 
+-&gmac0 {
+-	phy-mode = "rgmii";
+-	clock_in_out = "output";
+-
+-	snps,reset-gpio = <&gpio2 RK_PD3 GPIO_ACTIVE_LOW>;
+-	snps,reset-active-low;
+-	/* Reset time is 20ms, 100ms for rtl8211f */
+-	snps,reset-delays-us = <0 20000 100000>;
+-	assigned-clocks = <&cru SCLK_GMAC0_RX_TX>, <&cru SCLK_GMAC0>;
+-	assigned-clock-parents = <&cru SCLK_GMAC0_RGMII_SPEED>;
+-	assigned-clock-rates = <0>, <125000000>;
+-
+-	pinctrl-names = "default";
+-	pinctrl-0 = <&gmac0_miim
+-		     &gmac0_tx_bus2
+-		     &gmac0_rx_bus2
+-		     &gmac0_rgmii_clk
+-		     &gmac0_rgmii_bus>;
+-
+-	tx_delay = <0x3c>;
+-	rx_delay = <0x2f>;
+-
+-	phy-handle = <&rgmii_phy0>;
+-	status = "disabled";
+-};
+-
+-&gmac1 {
+-	phy-mode = "rgmii";
+-	clock_in_out = "output";
+-
+-	snps,reset-gpio = <&gpio2 RK_PD1 GPIO_ACTIVE_LOW>;
+-	snps,reset-active-low;
+-	/* Reset time is 20ms, 100ms for rtl8211f */
+-	snps,reset-delays-us = <0 20000 100000>;
+-
+-	assigned-clocks = <&cru SCLK_GMAC1_RX_TX>, <&cru SCLK_GMAC1>;
+-	assigned-clock-parents = <&cru SCLK_GMAC1_RGMII_SPEED>;
+-	assigned-clock-rates = <0>, <125000000>;
+-
+-	pinctrl-names = "default";
+-	pinctrl-0 = <&gmac1m1_miim
+-		     &gmac1m1_tx_bus2
+-		     &gmac1m1_rx_bus2
+-		     &gmac1m1_rgmii_clk
+-		     &gmac1m1_rgmii_bus>;
+-
+-	tx_delay = <0x4f>;
+-	rx_delay = <0x26>;
+-
+-	phy-handle = <&rgmii_phy1>;
+-	status = "disabled";
+-};
+-
+-&mdio0 {
+-	rgmii_phy0: phy@0 {
+-		compatible = "ethernet-phy-ieee802.3-c22";
+-		reg = <0x0>;
+-	};
+-};
+-
+-&mdio1 {
+-	rgmii_phy1: phy@0 {
+-		compatible = "ethernet-phy-ieee802.3-c22";
+-		reg = <0x0>;
+-	};
+-};
+-
+-&crypto {
+-	status = "okay";
+-};
+-
+ &uart2 {
+ 	status = "okay";
+ };
+diff --git a/arch/arm/dts/rk3568-u-boot.dtsi b/arch/arm/dts/rk3568-u-boot.dtsi
+index f4a466e..2a593f8 100644
+--- a/arch/arm/dts/rk3568-u-boot.dtsi
++++ b/arch/arm/dts/rk3568-u-boot.dtsi
+@@ -15,7 +15,29 @@
+ 
+ 	chosen {
+ 		stdout-path = &uart2;
+-		u-boot,spl-boot-order = &sdmmc0, &sdhci, &nandc0, &spi_nand, &spi_nor;
++		u-boot,spl-boot-order = &sdmmc0;
++	};
++
++	firmware {
++		u-boot,dm-spl;
++		scmi: scmi {
++			u-boot,dm-spl;
++			compatible = "arm,scmi-smc";
++			shmem = <&scmi_shmem>;
++			arm,smc-id = <0x82000010>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			scmi_clk: protocol@14 {
++				u-boot,dm-spl;
++				reg = <0x14>;
++				#clock-cells = <1>;
++			};
++		};
++	};
++	scmi_shmem: scmi-shmem@10f000 {
++		u-boot,dm-spl;
++		compatible = "arm,scmi-shmem";
++		reg = <0x0 0x0010f000 0x0 0x100>;
+ 	};
+ };
+ 
+@@ -24,10 +46,6 @@
+ 	status = "okay";
+ };
+ 
+-&crypto {
+-	u-boot,dm-pre-reloc;
+-};
+-
+ &uart2 {
+ 	clock-frequency = <24000000>;
+ 	u-boot,dm-spl;
+@@ -46,46 +64,6 @@
+ 	status = "okay";
+ };
+ 
+-&usb2phy0_grf {
+-	u-boot,dm-pre-reloc;
+-	status = "okay";
+-};
+-
+-&usbdrd30 {
+-	u-boot,dm-pre-reloc;
+-	status = "okay";
+-};
+-
+-&usbdrd_dwc3 {
+-	u-boot,dm-pre-reloc;
+-	status = "okay";
+-};
+-
+-&usbhost30 {
+-	u-boot,dm-pre-reloc;
+-	status = "okay";
+-};
+-
+-&usbhost_dwc3 {
+-	u-boot,dm-pre-reloc;
+-	status = "okay";
+-};
+-
+-&usb2phy0 {
+-	u-boot,dm-pre-reloc;
+-	status = "okay";
+-};
+-
+-&u2phy0_otg {
+-	u-boot,dm-pre-reloc;
+-	status = "okay";
+-};
+-
+-&u2phy0_host {
+-	u-boot,dm-pre-reloc;
+-	status = "okay";
+-};
+-
+ &cru {
+ 	u-boot,dm-pre-reloc;
+ 	status = "okay";
+@@ -96,46 +74,6 @@
+ 	status = "okay";
+ };
+ 
+-&rng {
+-	u-boot,dm-pre-reloc;
+-	status = "okay";
+-};
+-
+-&sfc {
+-	u-boot,dm-spl;
+-	/delete-property/ pinctrl-names;
+-	/delete-property/ pinctrl-0;
+-	/delete-property/ assigned-clocks;
+-	/delete-property/ assigned-clock-rates;
+-	status = "okay";
+-
+-	#address-cells = <1>;
+-	#size-cells = <0>;
+-	spi_nand: flash@0 {
+-		u-boot,dm-spl;
+-		compatible = "spi-nand";
+-		reg = <0>;
+-		spi-tx-bus-width = <1>;
+-		spi-rx-bus-width = <4>;
+-		spi-max-frequency = <96000000>;
+-	};
+-
+-	spi_nor: flash@1 {
+-		u-boot,dm-spl;
+-		compatible = "jedec,spi-nor";
+-		label = "sfc_nor";
+-		reg = <0>;
+-		spi-tx-bus-width = <1>;
+-		spi-rx-bus-width = <4>;
+-		spi-max-frequency = <100000000>;
+-	};
+-};
+-
+-&saradc {
+-	u-boot,dm-spl;
+-	status = "okay";
+-};
+-
+ &sdmmc0 {
+ 	u-boot,dm-spl;
+ 	status = "okay";
+@@ -161,222 +99,6 @@
+ 	u-boot,dm-spl;
+ };
+ 
+-&sdmmc1 {
+-	u-boot,dm-spl;
+-	/delete-property/ pinctrl-names;
+-	/delete-property/ pinctrl-0;
+-	status = "okay";
+-};
+-
+-&sdhci {
+-	bus-width = <8>;
+-	u-boot,dm-spl;
+-	/delete-property/ pinctrl-names;
+-	/delete-property/ pinctrl-0;
+-	mmc-hs200-1_8v;
+-	status = "okay";
+-};
+-
+-&nandc0 {
+-	u-boot,dm-spl;
+-	status = "okay";
+-	#address-cells = <1>;
+-	#size-cells = <0>;
+-	/delete-property/ pinctrl-names;
+-	/delete-property/ pinctrl-0;
+-
+-	nand@0 {
+-		u-boot,dm-spl;
+-		reg = <0>;
+-		nand-ecc-mode = "hw_syndrome";
+-		nand-ecc-strength = <16>;
+-		nand-ecc-step-size = <1024>;
+-	};
+-};
+-
+-&gmac0_clkin{
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac1_clkin {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac0 {
+-	u-boot,dm-pre-reloc;
+-	phy-mode = "rgmii";
+-	clock_in_out = "output";
+-
+-	snps,reset-gpio = <&gpio2 RK_PD3 GPIO_ACTIVE_LOW>;
+-	snps,reset-active-low;
+-	/* Reset time is 20ms, 100ms for rtl8211f */
+-	snps,reset-delays-us = <0 20000 100000>;
+-	assigned-clocks = <&cru SCLK_GMAC0_RX_TX>, <&cru SCLK_GMAC0>;
+-	assigned-clock-parents = <&cru SCLK_GMAC0_RGMII_SPEED>;
+-	assigned-clock-rates = <0>, <125000000>;
+-
+-	pinctrl-names = "default";
+-	pinctrl-0 = <&gmac0_miim
+-		     &gmac0_tx_bus2
+-		     &gmac0_rx_bus2
+-		     &gmac0_rgmii_clk
+-		     &gmac0_rgmii_bus>;
+-
+-	tx_delay = <0x3c>;
+-	rx_delay = <0x2f>;
+-
+-	phy-handle = <&rgmii_phy0>;
+-	status = "disabled";
+-};
+-
+-&gmac1 {
+-	u-boot,dm-pre-reloc;
+-	phy-mode = "rgmii";
+-	clock_in_out = "output";
+-
+-	snps,reset-gpio = <&gpio2 RK_PD1 GPIO_ACTIVE_LOW>;
+-	snps,reset-active-low;
+-	/* Reset time is 20ms, 100ms for rtl8211f */
+-	snps,reset-delays-us = <0 20000 100000>;
+-
+-	assigned-clocks = <&cru SCLK_GMAC1_RX_TX>, <&cru SCLK_GMAC1>;
+-	assigned-clock-parents = <&cru SCLK_GMAC1_RGMII_SPEED>;
+-	assigned-clock-rates = <0>, <125000000>;
+-
+-	pinctrl-names = "default";
+-	pinctrl-0 = <&gmac1m1_miim
+-		     &gmac1m1_tx_bus2
+-		     &gmac1m1_rx_bus2
+-		     &gmac1m1_rgmii_clk
+-		     &gmac1m1_rgmii_bus>;
+-
+-	tx_delay = <0x4f>;
+-	rx_delay = <0x26>;
+-
+-	phy-handle = <&rgmii_phy1>;
+-	status = "disabled";
+-};
+-
+-&gmac0_stmmac_axi_setup {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac0_mtl_rx_setup {
+-	u-boot,dm-pre-reloc;
+-	queue0 {
+-		u-boot,dm-pre-reloc;
+-	};
+-};
+-
+-&gmac0_mtl_tx_setup {
+-	u-boot,dm-pre-reloc;
+-	queue0 {
+-		u-boot,dm-pre-reloc;
+-	};
+-};
+-
+-&gmac1_stmmac_axi_setup {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac1_mtl_rx_setup {
+-	u-boot,dm-pre-reloc;
+-	queue0 {
+-		u-boot,dm-pre-reloc;
+-	};
+-};
+-
+-&gmac1_mtl_tx_setup {
+-	u-boot,dm-pre-reloc;
+-	queue0 {
+-		u-boot,dm-pre-reloc;
+-	};
+-};
+-
+-&mdio0 {
+-	u-boot,dm-pre-reloc;
+-	rgmii_phy0: phy@0 {
+-		compatible = "ethernet-phy-ieee802.3-c22";
+-		u-boot,dm-pre-reloc;
+-		reg = <0x0>;
+-	};
+-};
+-
+-&mdio1 {
+-	u-boot,dm-pre-reloc;
+-	rgmii_phy1: phy@0 {
+-		compatible = "ethernet-phy-ieee802.3-c22";
+-		u-boot,dm-pre-reloc;
+-		reg = <0x0>;
+-	};
+-};
+-
+-&gmac0_miim {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac0_clkinout {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac0_rx_bus2 {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac0_tx_bus2 {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac0_rgmii_clk {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac0_rgmii_bus {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac1m1_miim {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac1m1_clkinout {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac1m1_rx_bus2 {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac1m1_tx_bus2 {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac1m1_rgmii_clk {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&gmac1m1_rgmii_bus {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&eth0_clkout_pins {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&eth1m1_clkout_pins {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&pcie30phy {
+-	u-boot,dm-pre-reloc;
+-	status = "okay";
+-};
+-
+-&pcie3x2 {
+-	u-boot,dm-pre-reloc;
+-	status = "okay";
+-};
+-
+ &pinctrl {
+ 	u-boot,dm-pre-reloc;
+ 	status = "okay";
+@@ -390,19 +112,6 @@
+ 	u-boot,dm-spl;
+ };
+ 
+-&gpio2 {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&pcfg_pull_none_drv_level_1 {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-&pcfg_pull_none_drv_level_2 {
+-	u-boot,dm-pre-reloc;
+-};
+-
+-
+ &pcfg_pull_up_drv_level_1 {
+ 	u-boot,dm-spl;
+ };
+@@ -419,11 +128,6 @@
+ 	u-boot,dm-pre-reloc;
+ };
+ 
+-&secure_otp {
+-	u-boot,dm-spl;
+-};
+-
+-&wdt {
+-	u-boot,dm-pre-reloc;
+-	status = "okay";
+-};
++&i2c0 { u-boot,dm-spl; status = "okay"; };
++&i2c0_xfer { u-boot,dm-spl; };
++&pcfg_pull_none_smt { u-boot,dm-spl; };
+diff --git a/arch/arm/mach-rockchip/board.c b/arch/arm/mach-rockchip/board.c
+index bd4593d..7f51736 100644
+--- a/arch/arm/mach-rockchip/board.c
++++ b/arch/arm/mach-rockchip/board.c
+@@ -5,6 +5,9 @@
+  */
+ 
+ #include <common.h>
++#include <i2c.h>
++#include <clk.h>
++#include <dm.h>
+ #include <amp.h>
+ #include <android_bootloader.h>
+ #include <android_image.h>
+@@ -363,32 +366,8 @@ static void cmdline_handle(void)
+ 
+ int board_late_init(void)
+ {
+-	rockchip_set_ethaddr();
+-	rockchip_set_serialno();
+-	setup_download_mode();
+-#if (CONFIG_ROCKCHIP_BOOT_MODE_REG > 0)
+-	setup_boot_mode();
+-#endif
+-#ifdef CONFIG_AMP
+-	amp_cpus_on();
+-#endif
+-#ifdef CONFIG_ROCKCHIP_USB_BOOT
+-	boot_from_udisk();
+-#endif
+-#ifdef CONFIG_DM_CHARGE_DISPLAY
+-	charge_display();
+-#endif
+-#ifdef CONFIG_DRM_ROCKCHIP
+-	rockchip_show_logo();
+-#endif
+-#ifdef CONFIG_ROCKCHIP_EINK_DISPLAY
+-	rockchip_eink_show_uboot_logo();
+-#endif
+ 	env_fixup();
+-	soc_clk_dump();
+-	cmdline_handle();
+-
+-	return rk_board_late_init();
++	return 0;
+ }
+ 
+ static void early_download(void)
+@@ -439,41 +418,34 @@ static void board_mtd_blk_map_partitions(void)
+ 
+ int board_init(void)
+ {
+-	board_debug_init();
+-
+-#ifdef DEBUG
+-	soc_clk_dump();
+-#endif
+-
+-#ifdef CONFIG_USING_KERNEL_DTB
+-#ifdef CONFIG_MTD_BLK
+-	board_mtd_blk_map_partitions();
+-#endif
+-	init_kernel_dtb();
+-#endif
+-	early_download();
++	extern void bt_mark(const char *, ulong);
++	extern int rockchip_get_scmi_clk(struct udevice **devp);
++	static const struct { u8 addr, reg, mask, val; } chip[] = {
++		{ 0x40, 0x00, 0x3f, 40 },	/* FAN53555 (board v2): 600 + 40 * 10 mV */
++		{ 0x1c, 0x11, 0x7f, 64 },	/* TCS4525 (board v1): 600 + 64 * 6.25 mV */
++	};
++	struct udevice *dev;
++	struct clk clk;
++	int i, volt = 0;
++	u8 v;
+ 
+-	/*
+-	 * pmucru isn't referenced on some platforms, so pmucru driver can't
+-	 * probe that the "assigned-clocks" is unused.
+-	 */
+ 	clks_probe();
+-#ifdef CONFIG_DM_REGULATOR
+-	if (regulators_enable_boot_on(is_hotkey(HK_REGULATOR)))
+-		debug("%s: Can't enable boot on regulator\n", __func__);
+-#endif
+-
+-#ifdef CONFIG_ROCKCHIP_IO_DOMAIN
+-	io_domain_init();
+-#endif
+-
+-	set_armclk_rate();
+-
+-#ifdef CONFIG_DM_DVFS
+-	dvfs_init(true);
+-#endif
+-
+-	return rk_board_init();
++	bt_mark("voltage", 0);
++	for (i = 0; i < 2 && !volt; i++) {
++		if (i2c_get_chip_for_busnum(0, chip[i].addr, 1, &dev) || dm_i2c_read(dev, chip[i].reg, &v, 1))
++			continue;
++		v = (v & ~chip[i].mask) | chip[i].val;
++		volt = !dm_i2c_write(dev, chip[i].reg, &v, 1);
++	}
++	bt_mark(volt ? "clock" : "no voltage chip", 0);
++	if (volt) {
++		udelay(300);
++		clk.id = 0;
++		if (!rockchip_get_scmi_clk(&clk.dev))
++			i = clk_set_rate(&clk, 1416000000);
++		bt_mark(i < 0 ? "clock failed" : "clock set", 0);
++	}
++	return 0;
+ }
+ 
+ int interrupt_debugger_init(void)
+diff --git a/arch/arm/mach-rockchip/param.c b/arch/arm/mach-rockchip/param.c
+index f006609..c28ea37 100644
+--- a/arch/arm/mach-rockchip/param.c
++++ b/arch/arm/mach-rockchip/param.c
+@@ -315,17 +315,7 @@ struct memblock *param_parse_ddr_mem(int *out_count)
+ #endif
+ 
+ 	/* Leagcy */
+-	ret = uclass_get_device(UCLASS_RAM, 0, &dev);
+-	if (ret) {
+-		debug("DRAM init failed: %d\n", ret);
+-		return NULL;
+-	}
+-	ret = ram_get_info(dev, &ram);
+-	if (ret) {
+-		debug("Cannot get DRAM size: %d\n", ret);
+-		return NULL;
+-	}
+-
++	ram.base = 0; ram.size = SZ_1G; (void)dev; (void)ret;
+ 	debug("SDRAM base=%lx, size=%lx\n",
+ 	      (unsigned long)ram.base, (unsigned long)ram.size);
+ 
+diff --git a/arch/arm/mach-rockchip/sdram.c b/arch/arm/mach-rockchip/sdram.c
+index 53e356c..fb029da 100644
+--- a/arch/arm/mach-rockchip/sdram.c
++++ b/arch/arm/mach-rockchip/sdram.c
+@@ -178,7 +178,10 @@ int dram_init_banksize(void)
+ 
+ int dram_init(void)
+ {
++	extern void bt_mark(const char *, ulong);
++	bt_mark("dram", 0x11);
+ 	gd->ram_size = bidram_get_ram_size();
++	bt_mark("dram", 0x12);
+ 	if (!gd->ram_size)
+ 		return -ENOMEM;
+ 
+diff --git a/cmd/pxe.c b/cmd/pxe.c
+index 7043ad1..fb3fe35 100644
+--- a/cmd/pxe.c
++++ b/cmd/pxe.c
+@@ -624,6 +624,8 @@ static int label_boot(cmd_tbl_t *cmdtp, struct pxe_label *label)
+ 	ulong kernel_addr;
+ 	void *buf;
+ 
++	extern void bt_mark(const char *, ulong);
++	bt_mark("label_boot", 0);
+ 	label_print(label);
+ 
+ 	label->attempted = 1;
+@@ -699,6 +701,7 @@ static int label_boot(cmd_tbl_t *cmdtp, struct pxe_label *label)
+ 		}
+ 	}
+ 
++	bt_mark("kernel_read", 0);
+ 	bootm_argv[1] = env_get("kernel_addr_r");
+ 
+ 	/*
+diff --git a/common/Makefile b/common/Makefile
+index 9a46d8a..f0846c5 100644
+--- a/common/Makefile
++++ b/common/Makefile
+@@ -11,6 +11,7 @@ obj-y += init/
+ obj-$(CONFIG_SUPPORT_USBPLUG) += usbplug/
+ 
+ obj-y += main.o
++obj-y += boottimes.o
+ obj-y += exports.o
+ obj-$(CONFIG_HASH) += hash.o
+ obj-$(CONFIG_HUSH_PARSER) += cli_hush.o
+diff --git a/common/board_f.c b/common/board_f.c
+index 6ba70ae..eb6839a 100644
+--- a/common/board_f.c
++++ b/common/board_f.c
+@@ -781,6 +781,7 @@ static int initf_console_record(void)
+ 
+ static int initf_dm(void)
+ {
++	return 0;
+ #if defined(CONFIG_DM) && CONFIG_VAL(SYS_MALLOC_F_LEN)
+ 	int ret;
+ 
+@@ -964,6 +965,7 @@ void board_init_f(ulong boot_flags)
+ {
+ 	gd->flags = boot_flags;
+ 	gd->have_console = 0;
++	icache_enable();
+ 
+ 	if (initcall_run_list(init_sequence_f))
+ 		hang();
+diff --git a/common/bootm.c b/common/bootm.c
+index 9d9436b..c4f168b 100644
+--- a/common/bootm.c
++++ b/common/bootm.c
+@@ -509,6 +509,8 @@ static int bootm_load_os(bootm_headers_t *images, unsigned long *load_end,
+ 	void *load_buf, *image_buf;
+ 	int err;
+ 
++	extern void bt_mark(const char *, ulong);
++	bt_mark("unpack", 0);
+ 	load_buf = map_sysmem(load, 0);
+ 	image_buf = map_sysmem(os.image_start, image_len);
+ 	err = bootm_decomp_image(os.comp, load, os.image_start, os.type,
+@@ -518,7 +520,9 @@ static int bootm_load_os(bootm_headers_t *images, unsigned long *load_end,
+ 		bootstage_error(BOOTSTAGE_ID_DECOMP_IMAGE);
+ 		return err;
+ 	}
++	bt_mark("flush", 0);
+ 	flush_cache(load, ALIGN(*load_end - load, ARCH_DMA_MINALIGN));
++	bt_mark("unpacked", 0);
+ 
+ 	debug("   kernel loaded at 0x%08lx, end = 0x%08lx\n", load, *load_end);
+ 	bootstage_mark(BOOTSTAGE_ID_KERNEL_LOADED);
+@@ -839,6 +843,8 @@ static image_header_t *image_get_kernel(ulong img_addr, int verify)
+ 		return NULL;
+ 	}
+ 
++	extern void bt_mark(const char *, ulong);
++	bt_mark("crc", 0);
+ 	bootstage_mark(BOOTSTAGE_ID_CHECK_CHECKSUM);
+ 	image_print_contents(hdr);
+ 
+diff --git a/common/boottimes.c b/common/boottimes.c
+new file mode 100644
+index 0000000..544af24
+--- /dev/null
++++ b/common/boottimes.c
+@@ -0,0 +1,30 @@
++
++#include <common.h>
++#include <fdt_support.h>
++#include <linux/libfdt.h>
++#define MAX 220
++static struct { u32 us; u32 fn; const char *name; } bt[MAX] __attribute__((section(".data")));
++static int bt_n __attribute__((section(".data"))) = 0;
++void bt_mark(const char *name, ulong fn)
++{
++	u64 t;
++	asm volatile("isb; mrs %0, cntpct_el0" : "=r" (t));
++	*(volatile u32 *)0xfdc2021cUL = fn ? fn : 0xf0000000 + bt_n;
++	if (bt_n >= MAX) return;
++	bt[bt_n].us = t / 24; bt[bt_n].fn = fn; bt[bt_n].name = name; bt_n++;
++}
++void bt_fdt(void *fdt)
++{
++	static char buf[7000];
++	int i, n = 0, node = fdt_path_offset(fdt, "/chosen");
++	bt_mark("fdt", 0);
++	*(volatile u32 *)0xfdc20214UL = 1;
++	*(volatile u32 *)0xfdc20210UL = 0;	/* the card did well */
++	for (i = 0; i < bt_n && n < sizeof(buf) - 60; i++)
++		n += bt[i].fn ? sprintf(buf + n, "%u %x\n", bt[i].us, bt[i].fn)
++			      : sprintf(buf + n, "%u %s\n", bt[i].us, bt[i].name);
++	if (node >= 0) fdt_setprop(fdt, node, "bassos,uboot-times", buf, n + 1);
++	extern int sd_tuned;
++	node = fdt_path_offset(fdt, "/dwmmc@fe2b0000");
++	if (sd_tuned >= 0 && node >= 0) fdt_setprop_u32(fdt, node, "bassos,sample-phase", sd_tuned % 1000);
++}
+diff --git a/common/fdt_support.c b/common/fdt_support.c
+index 948565a..72b7bb9 100644
+--- a/common/fdt_support.c
++++ b/common/fdt_support.c
+@@ -278,6 +278,7 @@ int fdt_initrd(void *fdt, ulong initrd_start, ulong initrd_end)
+ 	return 0;
+ }
+ 
++extern void bt_fdt(void *);
+ int fdt_chosen(void *fdt)
+ {
+ 	/*
+@@ -377,6 +378,7 @@ int fdt_chosen(void *fdt)
+ 	if (dump)
+ 		printf("## Merged bootargs: %s\n", env_get("bootargs"));
+ 
++	bt_fdt(fdt);
+ 	return fdt_fixup_stdout(fdt, nodeoffset);
+ }
+ 
+diff --git a/common/main.c b/common/main.c
+index 225d069..75702b4 100644
+--- a/common/main.c
++++ b/common/main.c
+@@ -50,6 +50,8 @@ static void run_preboot_environment_command(void)
+ void main_loop(void)
+ {
+ 	const char *s;
++	extern void bt_mark(const char *, ulong);
++	bt_mark("main_loop", 0);
+ 
+ 	bootstage_mark_name(BOOTSTAGE_ID_MAIN_LOOP, "main_loop");
+ 
+diff --git a/drivers/mmc/dw_mmc.c b/drivers/mmc/dw_mmc.c
+index a8c127c..53adf2b 100644
+--- a/drivers/mmc/dw_mmc.c
++++ b/drivers/mmc/dw_mmc.c
+@@ -875,3 +875,7 @@ int add_dwmci(struct dwmci_host *host, u32 max_clk, u32 min_clk)
+ 	return 0;
+ }
+ #endif
++
++#ifndef CONFIG_SPL_BUILD
++#include "sd_uhs.c"
++#endif
+diff --git a/drivers/mmc/mmc.c b/drivers/mmc/mmc.c
+index d1cc6cf..d75257d 100644
+--- a/drivers/mmc/mmc.c
++++ b/drivers/mmc/mmc.c
+@@ -9,6 +9,7 @@
+ 
+ #include <config.h>
+ #include <common.h>
++#include <asm/io.h>
+ #include <command.h>
+ #include <dm.h>
+ #include <dm/device-internal.h>
+@@ -497,8 +498,49 @@ static int mmc_go_idle(struct mmc *mmc)
+ }
+ 
+ #ifndef CONFIG_MMC_USE_PRE_CONFIG
++extern void bt_mark(const char *, ulong);
++static int sd_switch(struct mmc *mmc, int mode, int group, u8 value, u8 *resp);
++int dwmci_sd_18v(struct mmc *mmc, int ask);
++int dwmci_sd_tune(struct mmc *mmc);
++/* Set while the fast mode is unproven: a start that finds it set does without. */
++#define UHS_FLAG (*(volatile u32 *)0xfdc20210UL)
++#define UHS_TRY 0x55485321
++static int uhs, v18;
++int sd_tuned = -1;
++
++static int sd_uhs(struct mmc *mmc)
++{
++	ALLOC_CACHE_ALIGN_BUFFER(uint, st, 16);
++	static char how[24];
++	int r;
++
++	if (!uhs || sd_switch(mmc, SD_SWITCH_CHECK, 0, 3, (u8 *)st) || !(__be32_to_cpu(st[3]) & 0x00080000))
++		return 0;
++	/* A card that offered 1.8 V and then did not go there is still at 3.3 V, and stays there. One that does
++	   not offer it is there already, from before a restart. */
++	if (!v18 && ((mmc->ocr & (1 << 24)) || dwmci_sd_18v(mmc, 0)))
++		return 0;
++	if (sd_switch(mmc, SD_SWITCH_SWITCH, 0, 3, (u8 *)st) || (__be32_to_cpu(st[4]) & 0x0f000000) != 0x03000000)
++		return 0;
++	mmc_set_clock(mmc, 150000000);
++	r = dwmci_sd_tune(mmc);
++	sprintf(how, "sdr104 %d", r);
++	bt_mark(how, 0);
++	sd_tuned = r;
++	if (r >= 0)
++		return 0;
++	writel(0xffff0000, 0xfdd20584);
++	sd_switch(mmc, SD_SWITCH_SWITCH, 0, 1, (u8 *)st);
++	mmc_set_clock(mmc, 50000000);
++	return 0;
++}
++
+ static int sd_send_op_cond(struct mmc *mmc)
+ {
++	uhs = UHS_FLAG != UHS_TRY && mmc->cfg->f_max >= 150000000;
++	UHS_FLAG = uhs ? UHS_TRY : 0;
++	v18 = 0;
++	bt_mark(uhs ? "card" : "card, slow", 0);
+ 	int timeout = 1000;
+ 	int err;
+ 	struct mmc_cmd cmd;
+@@ -527,7 +569,7 @@ static int sd_send_op_cond(struct mmc *mmc)
+ 			(mmc->cfg->voltages & 0xff8000);
+ 
+ 		if (mmc->version == SD_VERSION_2)
+-			cmd.cmdarg |= OCR_HCS;
++			cmd.cmdarg |= OCR_HCS | (uhs ? 1 << 24 : 0);
+ 
+ 		err = mmc_send_cmd(mmc, &cmd, NULL);
+ 
+@@ -561,6 +603,11 @@ static int sd_send_op_cond(struct mmc *mmc)
+ 
+ 	mmc->high_capacity = ((mmc->ocr & OCR_HCS) == OCR_HCS);
+ 	mmc->rca = 0;
++	bt_mark("card ready", 0);
++	if (uhs && (mmc->ocr & (1 << 24))) {
++		v18 = !dwmci_sd_18v(mmc, 1);
++		bt_mark(v18 ? "1.8 V" : "1.8 V failed", 0);
++	}
+ 
+ 	return 0;
+ }
+@@ -2007,6 +2054,7 @@ static int mmc_startup(struct mmc *mmc)
+ 			tran_speed = 25000000;
+ 
+ 		mmc_set_clock(mmc, tran_speed);
++		sd_uhs(mmc);
+ 	}
+ 
+ 	/* Fix the block length for DDR mode */
+diff --git a/drivers/mmc/rockchip_dw_mmc.c b/drivers/mmc/rockchip_dw_mmc.c
+index d2a4d2c..c663bc6 100644
+--- a/drivers/mmc/rockchip_dw_mmc.c
++++ b/drivers/mmc/rockchip_dw_mmc.c
+@@ -69,7 +69,7 @@ static uint rockchip_dwmmc_get_mmc_clk(struct dwmci_host *host, uint freq)
+ 	if (mmc_card_ddr52(host->mmc) && host->mmc->bus_width == 8)
+ 		freq *= 2;
+ 
+-	ret = clk_set_rate(&priv->clk, freq);
++	ret = clk_set_rate(&priv->clk, freq == 50000000 ? 100000000 : freq == 150000000 ? 300000000 : freq);
+ 	if (ret < 0) {
+ 		debug("%s: err=%d\n", __func__, ret);
+ 		return ret;
+diff --git a/drivers/mmc/sd_uhs.c b/drivers/mmc/sd_uhs.c
+new file mode 100755
+index 0000000..aa92eef
+--- /dev/null
++++ b/drivers/mmc/sd_uhs.c
+@@ -0,0 +1,89 @@
++/*
++ * SDR104 for the RGB30's card: 1.8 V signals, 150 MHz, 4 bits. Included by dw_mmc.c.
++ * vccio_sd is the RK817's LDO5; the pins' own voltage switch is bit 3 of PMUGRF IO_VSEL0/1.
++ */
++#include <i2c.h>
++#define VOLT_SWITCH (1 << 28)
++
++static int uhs_clk(struct dwmci_host *host, u32 on)
++{
++	int i;
++
++	dwmci_writel(host, DWMCI_CLKENA, on);
++	dwmci_writel(host, DWMCI_CMD, DWMCI_CMD_PRV_DAT_WAIT | DWMCI_CMD_UPD_CLK | VOLT_SWITCH | DWMCI_CMD_START);
++	for (i = 0; i < 10000; i++)
++		if (!(dwmci_readl(host, DWMCI_CMD) & DWMCI_CMD_START))
++			return 0;
++	return -ETIMEDOUT;
++}
++
++/* To 1.8 V; ask: with CMD11 (else the card is there already, after a restart). */
++int dwmci_sd_18v(struct mmc *mmc, int ask)
++{
++	struct dwmci_host *host = mmc->priv;
++	struct udevice *pmic;
++	u32 st = 0;
++	u8 v = (1800 - 600) / 25;
++	int i;
++
++	if (i2c_get_chip_for_busnum(0, 0x20, 1, &pmic))
++		return -ENODEV;
++	if (ask) {
++		uhs_clk(host, 1);
++		dwmci_writel(host, DWMCI_RINTSTS, DWMCI_INTMSK_ALL);
++		dwmci_writel(host, DWMCI_CMDARG, 0);
++		dwmci_writel(host, DWMCI_CMD, 11 | DWMCI_CMD_START | DWMCI_CMD_RESP_EXP | DWMCI_CMD_CHECK_CRC |
++			     DWMCI_CMD_PRV_DAT_WAIT | DWMCI_CMD_USE_HOLD_REG | VOLT_SWITCH);
++		for (i = 0; i < 20000; i++) {
++			st = dwmci_readl(host, DWMCI_RINTSTS);
++			if (st & (DWMCI_INTMSK_CDONE | DWMCI_INTMSK_HTO | DWMCI_INTMSK_RTO | DWMCI_INTMSK_RE))
++				break;
++			udelay(1);
++		}
++		if (!(st & (DWMCI_INTMSK_CDONE | DWMCI_INTMSK_HTO)) || (st & (DWMCI_INTMSK_RTO | DWMCI_INTMSK_RE))) {
++			dwmci_writel(host, DWMCI_RINTSTS, DWMCI_INTMSK_ALL);
++			return -EIO;
++		}
++		udelay(1000);
++	}
++	uhs_clk(host, 0);
++	if (dm_i2c_write(pmic, 0xcc + 2 * (5 - 1), &v, 1))
++		return -EIO;
++	udelay(2000);
++	writel(BIT(16 + 3) | BIT(3), 0xfdc20140);
++	writel(BIT(16 + 3), 0xfdc20144);
++	dwmci_writel(host, DWMCI_UHS_REG, dwmci_readl(host, DWMCI_UHS_REG) | 1);
++	udelay(3000);
++	uhs_clk(host, 1);
++	udelay(1000);
++	st = dwmci_readl(host, DWMCI_STATUS);
++	dwmci_writel(host, DWMCI_RINTSTS, DWMCI_INTMSK_ALL);
++	return (st & DWMCI_BUSY) ? -EBUSY : 0;
++}
++
++/* The moment to sample at: the middle of the longest run of moments that read well. */
++int dwmci_sd_tune(struct mmc *mmc)
++{
++	enum { N = 24 };
++	int i, ok[N], run = 0, best = 0, end = 0, deg;
++
++	for (i = 0; i <= N; i++) {
++		deg = i < N ? i * 360 / N : 0;
++		if (i == N) {
++			for (i = 0; i < 2 * N; i++) {
++				run = ok[i % N] ? run + 1 : 0;
++				if (run > best) { best = run; end = i; }
++			}
++			if (best > N) best = N;
++			if (best < 4)
++				return -EIO;
++			deg = ((2 * end - best + 1) * 360 / N / 2 + 360) % 360;
++		}
++		/* quarters, then delay elements of 60 ps; a turn is 6667 ps */
++		writel(0xffff0000 | (((deg % 90) ? 1 << 10 : 0) | ((deg % 90) * 6667 / 360 / 60) << 2 | deg / 90) << 1, 0xfdd20584);
++		if (i >= N)
++			break;
++		ok[i] = !mmc_send_tuning(mmc, 19);
++	}
++	return best * 1000 + deg;
++}
+diff --git a/drivers/serial/serial-uclass.c b/drivers/serial/serial-uclass.c
+index 2c37643..63ba91c 100644
+--- a/drivers/serial/serial-uclass.c
++++ b/drivers/serial/serial-uclass.c
+@@ -413,8 +413,6 @@ static int on_baudrate(const char *name, const char *value, enum env_op op,
+ 
+ 		serial_setbrg();
+ 
+-		udelay(50000);
+-
+ 		if ((flags & H_INTERACTIVE) != 0)
+ 			while (1) {
+ 				if (getc() == '\r')
+diff --git a/include/configs/evb_rk3568.h b/include/configs/evb_rk3568.h
+index 4cf4d3e..dcfaca3 100644
+--- a/include/configs/evb_rk3568.h
++++ b/include/configs/evb_rk3568.h
+@@ -19,7 +19,10 @@
+ #define CONFIG_SYS_MMC_ENV_DEV		0
+ 
+ #undef CONFIG_BOOTCOMMAND
+-#define CONFIG_BOOTCOMMAND RKIMG_BOOTCOMMAND
++#define CONFIG_BOOTCOMMAND \
++	"sysboot mmc 1:3 any ${scriptaddr} /extlinux/extlinux.conf;" \
++	"sysboot mmc 1:3 any ${scriptaddr} /boot/extlinux/extlinux.conf;" \
++	"reset"
+ 
+ #define CONFIG_SET_DFU_ALT_INFO
+ #define DFU_ALT_BOOT_EMMC \
+diff --git a/include/configs/rk3568_common.h b/include/configs/rk3568_common.h
+index 11a93c2..3721df3 100644
+--- a/include/configs/rk3568_common.h
++++ b/include/configs/rk3568_common.h
+@@ -111,7 +111,6 @@
+ #endif
+ 
+ /* rockchip ohci host driver */
+-#define CONFIG_USB_OHCI_NEW
+ #define CONFIG_SYS_USB_OHCI_MAX_ROOT_PORTS	1
+ 
+ #define CONFIG_LIB_HW_RAND
+diff --git a/lib/Makefile b/lib/Makefile
+index 80d6dea..5e40088 100644
+--- a/lib/Makefile
++++ b/lib/Makefile
+@@ -116,3 +116,5 @@ obj-y += vsprintf.o panic.o strto.o strmhz.o
+ endif
+ 
+ subdir-ccflags-$(CONFIG_CC_OPTIMIZE_LIBS_FOR_SPEED) += -O2
++
++CFLAGS_lz4_wrapper.o += -O3
+diff --git a/lib/crc32.c b/lib/crc32.c
+index 9759212..3571ea9 100644
+--- a/lib/crc32.c
++++ b/lib/crc32.c
+@@ -220,6 +220,16 @@ uint32_t ZEXPORT crc32_no_comp(uint32_t crc, const Bytef *buf, uInt len)
+ 
+ uint32_t ZEXPORT crc32 (uint32_t crc, const Bytef *p, uInt len)
+ {
++#if defined(CONFIG_ARM64) && !defined(USE_HOSTCC)
++	crc = ~crc;
++	for (; len && ((ulong)p & 7); len--, p++)
++		asm(".arch armv8-a+crc\n crc32b %w0, %w0, %w1" : "+r" (crc) : "r" (*p));
++	for (; len >= 8; len -= 8, p += 8)
++		asm(".arch armv8-a+crc\n crc32x %w0, %w0, %x1" : "+r" (crc) : "r" (*(const u64 *)p));
++	for (; len; len--, p++)
++		asm(".arch armv8-a+crc\n crc32b %w0, %w0, %w1" : "+r" (crc) : "r" (*p));
++	return ~crc;
++#endif
+      return crc32_no_comp(crc ^ 0xffffffffL, p, len) ^ 0xffffffffL;
+ }
+ 
+diff --git a/lib/initcall.c b/lib/initcall.c
+index 6a625ad..801eb23 100644
+--- a/lib/initcall.c
++++ b/lib/initcall.c
+@@ -7,6 +7,11 @@
+ #include <common.h>
+ #include <initcall.h>
+ #include <efi.h>
++#ifndef CONFIG_SPL_BUILD
++void bt_mark(const char *name, ulong fn);
++#else
++#define bt_mark(a, b)
++#endif
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+@@ -43,6 +48,7 @@ int initcall_run_list(const init_fnc_t init_sequence[])
+ 		else
+ 			debug("\n");
+ 		call_get_ticks(&start);
++		bt_mark(0, (ulong)*init_fnc_ptr - reloc_ofs);
+ 		ret = (*init_fnc_ptr)();
+ 		call_get_ticks(&end);
+ 
+diff --git a/lib/lz4_wrapper.c b/lib/lz4_wrapper.c
+index 0e21707..66153f0 100644
+--- a/lib/lz4_wrapper.c
++++ b/lib/lz4_wrapper.c
+@@ -10,8 +10,8 @@
+ #include <linux/types.h>
+ 
+ static u16 LZ4_readLE16(const void *src) { return le16_to_cpu(*(u16 *)src); }
+-static void LZ4_copy4(void *dst, const void *src) { memcpy(dst, src, 4); }
+-static void LZ4_copy8(void *dst, const void *src) { memcpy(dst, src, 8); }
++static void LZ4_copy4(void *dst, const void *src) { *(u32 *)dst = *(const u32 *)src; }
++static void LZ4_copy8(void *dst, const void *src) { *(u64 *)dst = *(const u64 *)src; }
+ 
+ typedef  uint8_t BYTE;
+ typedef uint16_t U16;

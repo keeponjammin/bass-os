@@ -1,0 +1,20 @@
+#!/bin/sh
+# Power-off and restart.
+bb=/usr/bin/busybox
+# Off after 20 s, whatever hangs.
+(/bin/sleep 20; echo o > /proc/sysrq-trigger) </dev/null >/dev/null 2>&1 &
+. /usr/share/bassos/lib.sh
+log_card
+percent=
+for f in /sys/class/power_supply/*/capacity; do { read -r percent < "$f"; } 2>/dev/null; done
+log "Going down, $(/bin/date '+%Y-%m-%d %H:%M:%S'), battery ${percent:-?}%"
+$bb killall5 -TERM
+n=0
+while [ "$n" -lt 20 ] && $bb fuser -m /mnt/sdcard >/dev/null 2>&1; do
+	/bin/sleep 0.05
+	n=$((n + 1))
+done
+$bb killall5 -KILL
+/bin/head -c 512 /dev/urandom > /data/random-seed 2>/dev/null
+/bin/sync
+/bin/umount -a -r 2>/dev/null

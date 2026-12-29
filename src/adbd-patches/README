@@ -1,0 +1,4 @@
+0001-0017  Buildroot's patches for android-tools, unchanged:
+           https://github.com/buildroot/buildroot/tree/8c96a8981f40689c352910372404216ab0d9482e/package/android-tools
+0100       adb shells stay root
+0101       adb over USB only

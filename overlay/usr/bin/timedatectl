@@ -1,0 +1,79 @@
+#!/bin/sh
+# What frontends use of systemd's timedatectl: show, set-ntp and status.
+set -u
+
+STATE_FILE="${BASSOS_NTP_STATE_FILE:-/data/ntp-enabled}"
+SYNC_FILE="${BASSOS_NTP_SYNC_FILE:-/run/bassos-ntp-synchronized}"
+NTP="${BASSOS_NTP:-/usr/sbin/bassos-ntp}"
+NTP_LOG="${BASSOS_NTP_LOG:-/var/log/bassos-ntp.log}"
+
+ntp() {
+	value=""
+	[ ! -s "$STATE_FILE" ] || IFS= read -r value < "$STATE_FILE" || true
+	[ "$value" = yes ] && echo yes || echo no
+}
+
+synced() {
+	[ -e "$SYNC_FILE" ] && echo yes || echo no
+}
+
+show() {
+	prop=""
+	value_only=0
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+			-p|--property) [ "$#" -ge 2 ] || return 1; prop="$2"; shift ;;
+			-p*) prop="${1#-p}" ;;
+			--property=*) prop="${1#--property=}" ;;
+			--value) value_only=1 ;;
+			*) return 1 ;;
+		esac
+		shift
+	done
+	for p in ${prop:-NTP NTPSynchronized}; do
+		case "$p" in
+			NTP) v="$(ntp)" ;;
+			NTPSynchronized) v="$(synced)" ;;
+			*) continue ;;
+		esac
+		if [ "$value_only" = 1 ]; then echo "$v"; else echo "$p=$v"; fi
+	done
+}
+
+set_ntp() {
+	case "${1:-}" in
+		yes|true|on|1) want=yes ;;
+		no|false|off|0) want=no ;;
+		*) echo "timedatectl: set-ntp takes yes or no" >&2; return 1 ;;
+	esac
+	tmp="$STATE_FILE.$$"
+	printf '%s\n' "$want" > "$tmp" && mv -f "$tmp" "$STATE_FILE" || {
+		rm -f "$tmp"
+		echo "timedatectl: cannot write $STATE_FILE" >&2
+		return 1
+	}
+	# Only /data: a plain sync waits for the games partition too.
+	sync -f "$STATE_FILE" 2>/dev/null || sync
+	if [ "$want" = yes ]; then
+		detach=""
+		! command -v setsid >/dev/null 2>&1 || detach=setsid
+		$detach "$NTP" run </dev/null >> "$NTP_LOG" 2>&1 &
+	else
+		"$NTP" stop
+	fi
+}
+
+case "${1:-status}" in
+	show) shift; show "$@" ;;
+	set-ntp) shift; set_ntp "$@" ;;
+	status)
+		echo "              Local time: $(date)"
+		echo "          Universal time: $(date -u)"
+		echo "System clock synchronized: $(synced)"
+		echo "             NTP service: $([ "$(ntp)" = yes ] && echo active || echo inactive)"
+		;;
+	*)
+		echo "timedatectl: Bass OS supports status, show and set-ntp" >&2
+		exit 1
+		;;
+esac

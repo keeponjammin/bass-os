@@ -1,0 +1,227 @@
+#!/bin/sh
+# The start, run by BusyBox init. What a frontend needs comes first, the rest
+# goes to the background. The shell starts a program for everything that is not a
+# builtin, so on this path builtins do what they can.
+#   p3 boot files, p4 and p7 root slots a and b, p5 /data, p6 the games partition
+
+[ ! -r /etc/bassos-release ] || . /etc/bassos-release
+DISK="${BASSOS_DISK:-/dev/mmcblk1}"
+# bassos-mounts does all mounts at once and prints which; the rest is done here.
+done_at=
+[ ! -x /usr/bin/bassos-mounts ] || done_at="$(/usr/bin/bassos-mounts "$DISK" 2>/dev/null)"
+there() { case " $done_at " in *" $1 "*) return 0 ;; esac; return 1; }
+mnt() { there "$2" || /bin/mount -t "$1" ${3:+-o "$3"} "$1" "$2"; }
+safe=nodev,noexec,nosuid
+mnt proc /proc "$safe"
+mnt sysfs /sys "$safe"
+dev_there=0
+while read -r _ at fs _; do
+	[ "$at $fs" != "/dev devtmpfs" ] || dev_there=1
+done < /proc/mounts
+[ "$dev_there" = 1 ] || mnt devtmpfs /dev
+mnt tmpfs /run mode=755,size=32m
+[ ! -x /usr/sbin/bassos-boost ] || /usr/sbin/bassos-boost on &
+if ! there preload && [ -x /usr/bin/bassos-preload ] && [ -r /usr/share/bassos/preload.list ]; then
+	: > /run/bassos-preload.running
+	{
+		/usr/bin/bassos-preload /usr/share/bassos/preload.list
+		/bin/rm -f /run/bassos-preload.running
+	} </dev/null >/dev/null 2>&1 &
+fi
+read -r t_rcs _ < /proc/uptime
+# SDL ignores a /dev/input whose modification time is zero.
+there /dev/input || /bin/touch -c -d @1 /dev/input 2>/dev/null
+
+. /usr/share/bassos/slots.sh
+. /usr/share/bassos/lib.sh
+read_active_slot
+ROOT_PART="$SLOT_ACTIVE_PART"
+DATA_PART="${DISK}p5"
+CARD_PART="${DISK}p6"
+export BASSOS_DISK="$DISK"
+# With no scheduler FAT's folders are read a sector at a time.
+echo kyber > "/sys/block/${DISK#/dev/}/queue/scheduler" 2>/dev/null
+# Closing an input device waits 20 ms for RCU otherwise.
+echo 1 2>/dev/null > /sys/kernel/rcu_expedited
+
+root_errors=0 root_fsck=0
+[ ! -r "/sys/fs/ext4/${ROOT_PART#/dev/}/errors_count" ] \
+	|| read -r root_errors < "/sys/fs/ext4/${ROOT_PART#/dev/}/errors_count"
+case "$root_errors" in
+0) ;;
+*)
+	if [ -x /usr/sbin/e2fsck ]; then
+		/usr/sbin/e2fsck -y "$ROOT_PART" >/dev/null 2>&1
+		root_fsck=$?
+		echo "bassos: the root had $root_errors recorded errors; e2fsck exit $root_fsck" > /dev/kmsg
+	fi
+	;;
+esac
+
+there /dev/shm || /bin/mkdir -p /dev/pts /dev/shm
+mnt devpts /dev/pts gid=5,mode=620
+mnt tmpfs /dev/shm mode=1777,size=256m
+mnt tmpfs /tmp mode=1777,size=256m
+# Switched on by the cable: the battery, and no frontend until the power button.
+charging=0
+if [ -x /usr/bin/bassos-charge ] && /usr/bin/bassos-charge due > /run/bassos-started-by 2>/dev/null \
+	&& there /data && [ ! -e /data/update/state ] && [ ! -e /data/expand-storage-pending ]; then
+	charging=1
+	: > /run/bassos-charging
+fi
+# The mark first: a status pill waits for the logo.
+if [ "$charging" = 0 ] && [ -x /usr/bin/bassos-splash ]; then
+	: > /run/bassos-splash.pending
+	/usr/bin/bassos-splash --logo </dev/null >/dev/null 2>&1 &
+fi
+mnt debugfs /sys/kernel/debug "$safe"
+mnt tmpfs /var mode=755,size=64m
+there /var || {
+	/bin/mkdir -p /var/lib/alsa /var/lib/dbus /var/log /var/tmp /var/empty /run/dbus
+	/bin/ln -s /run /var/run
+}
+data_kept=1
+if ! there /data && ! /bin/mount -t ext4 -o rw,noatime "$DATA_PART" /data 2>/dev/null; then
+	data_fsck=none
+	if [ -b "$DATA_PART" ] && [ -x /usr/sbin/e2fsck ]; then
+		/usr/sbin/e2fsck -y "$DATA_PART" >/dev/null 2>&1
+		data_fsck=$?
+	fi
+	if ! /bin/mount -t ext4 -o rw,noatime "$DATA_PART" /data 2>/dev/null; then
+		data_kept=0
+		/bin/mount -t tmpfs tmpfs /data
+	fi
+	echo "bassos: /data did not mount; e2fsck exit $data_fsck, kept=$data_kept" > /dev/kmsg
+fi
+if [ "$root_errors" = 0 ]; then
+	[ ! -e /data/root-repaired ] || /bin/rm -f /data/root-repaired
+else
+	# A repaired root no longer has the SHA-256 bassos-update knows.
+	/bin/rm -f "/data/update/root-$SLOT_ACTIVE"
+	# e2fsck changed a mounted filesystem: restart, once.
+	case "$root_fsck" in
+	2 | 3)
+		if [ "$data_kept" = 1 ] && [ ! -e /data/root-repaired ]; then
+			: > /data/root-repaired
+			/bin/sync
+			echo "bassos: the root was repaired while mounted; restarting" > /dev/kmsg
+			/sbin/reboot
+			exit 0 # init restarts once this script has ended
+		fi
+		;;
+	esac
+fi
+
+# An update on trial; exit 3 means it is restarting.
+[ ! -f /data/update/state ] || {
+	/usr/sbin/bassos-update boot-check
+	[ "$?" != 3 ] || exit 0
+}
+
+zone=
+[ ! -s /data/timezone ] || IFS= read -r zone < /data/timezone
+case "$zone" in '' | /* | *..*) zone= ;; esac
+[ -n "$zone" ] && [ -f "/usr/share/zoneinfo/$zone" ] || zone=Etc/UTC
+/bin/ln -sfn "/usr/share/zoneinfo/$zone" /run/localtime
+{
+	# The RTC keeps UTC.
+	/sbin/hwclock -u -s
+	[ ! -s /data/random-seed ] || /bin/cat /data/random-seed > /dev/urandom
+} </dev/null >/dev/null 2>&1 &
+# The codec starts with its output off.
+[ ! -x /usr/bin/amixer ] || /usr/bin/amixer -q cset name='Playback Path' SPK >/dev/null 2>&1 &
+
+mid=
+[ ! -s /data/machine-id ] || read -r mid < /data/machine-id
+if [ "${#mid}" != 32 ]; then
+	read -r mid < /proc/sys/kernel/random/uuid
+	ifs=$IFS IFS=-
+	# shellcheck disable=SC2086
+	set -- $mid
+	IFS=$ifs mid=$1$2$3$4$5
+	echo "$mid" 2>/dev/null > /data/machine-id || :
+fi
+echo "$mid" > /run/machine-id
+/bin/ln -sf /run/machine-id /var/lib/dbus/machine-id
+
+# The first start of a new card. The last 34 sectors are the backup GPT.
+grow=0
+d="${DISK#/dev/}" p="${CARD_PART#/dev/}"
+if { read -r disk_sectors < "/sys/class/block/$d/size" && read -r card_start < "/sys/class/block/$p/start" \
+	&& read -r card_sectors < "/sys/class/block/$p/size"; } 2>/dev/null; then
+	[ $((card_start + card_sectors)) -ge $((disk_sectors - 34)) ] || grow=1
+else
+	grow=1
+fi
+[ ! -e /data/expand-storage-pending ] || grow=1
+there /mnt/sdcard || [ "$grow" = 0 ] || BASSOS_CARD="$CARD_PART" /usr/sbin/expand-storage
+
+# iocharset folds case as Windows does, utf8 keeps long names whole.
+vfat_opts=rw,noatime,utf8,iocharset=iso8859-1,shortname=mixed
+if ! there /mnt/sdcard && ! /bin/mount -t vfat -o "$vfat_opts" "$CARD_PART" /mnt/sdcard 2>/dev/null \
+	&& ! /bin/mount -t exfat -o rw,noatime "$CARD_PART" /mnt/sdcard 2>/dev/null; then
+	/usr/sbin/fsck.fat -a "$CARD_PART" >/dev/null 2>&1
+	/bin/mount -t vfat -o "$vfat_opts" "$CARD_PART" /mnt/sdcard 2>/dev/null \
+		|| /bin/mount -o noatime "$CARD_PART" /mnt/sdcard 2>/dev/null
+fi
+read -r t_card _ < /proc/uptime
+
+card_keep
+log_card
+read -r boot_id < /proc/sys/kernel/random/boot_id
+log "=== Bass OS ${BASSOS_VERSION:-?} (${BASSOS_BUILD:-?}) on the ${BASSOS_MODEL:-RGB30}, root slot $SLOT_ACTIVE, boot ${boot_id%%-*}, $(date '+%Y-%m-%d %H:%M:%S') ==="
+log_move_early
+
+for u in /mnt/sdcard/*.bassupd /mnt/sdcard/Frontends/*/*.bassupd; do
+	[ -f "$u" ] || continue
+	/usr/sbin/bassos-update apply
+	[ "$?" != 3 ] || exit 0
+	break
+done
+
+nice -n 19 /usr/sbin/rgb30-dtb-check </dev/null >/dev/null 2>&1 &
+
+conf=/dev/null
+if mounted /mnt/sdcard; then
+	conf=/mnt/sdcard/bassos.conf
+	[ -f "$conf" ] || conf=/dev/null
+else
+	t_card=
+fi
+/usr/sbin/bassos-config "$conf"
+[ "$charging" = 1 ] || /usr/sbin/bassos-startup-sound </dev/null >/run/startup-sound.log 2>&1 &
+
+(
+	# /proc/self is this subshell, $$ is not.
+	read -r self _ < /proc/self/stat && renice -n 10 -p "$self"
+	[ "$charging" = 0 ] || /usr/sbin/usb-gadget-adb run &
+	while [ -e /run/bassos-charging ] && [ ! -e /run/boot-frontend-exec ]; do sleep 1; done
+	n=0
+	while [ ! -e /run/boot-frontend-exec ] && [ "$n" -lt 60 ]; do
+		sleep 0.25
+		n=$((n + 1))
+	done
+	(sleep 5; /usr/sbin/bassos-boost off) &
+	if [ "${BASSOS_WIFI:-1}" != 0 ] && [ -f /lib/modules/8821cs.ko ]; then
+		sleep 1
+		# insmod does not read modprobe.d.
+		opts="$(sed -n 's/^options 8821cs //p' /etc/modprobe.d/8821cs.conf 2>/dev/null)"
+		# shellcheck disable=SC2086
+		/sbin/insmod /lib/modules/8821cs.ko $opts 2>/dev/null
+		n=0
+		while [ ! -d /sys/class/net/wlan0 ] && [ "$n" -lt 40 ]; do
+			sleep 0.25
+			n=$((n + 1))
+		done
+		rfkill unblock wifi 2>/dev/null
+		ip link set wlan0 up 2>/dev/null
+	fi
+	if [ -s /data/ntp-enabled ] && read -r ntp < /data/ntp-enabled && [ "$ntp" = yes ]; then
+		/usr/sbin/bassos-ntp run </dev/null >> /var/log/bassos-ntp.log 2>&1 &
+	fi
+	/etc/init.d/dev </dev/null >/dev/null 2>&1 &
+	log_trim
+) </dev/null >/dev/null 2>&1 &
+read -r t_done _ < /proc/uptime
+printf 'rcs=%s\ncard=%s\nrcs_done=%s\n' "$t_rcs" "$t_card" "$t_done" > /run/boot-timeline
+: # rcS must succeed; init then starts frontend-session

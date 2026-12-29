@@ -1,0 +1,67 @@
+#!/bin/sh
+# Reads bassos.conf ($1) and puts the hostname, hosts, shadow and the settings
+# without the password in /run.
+set -eu
+export LC_ALL=C
+CONF="${1:-/dev/null}"
+RUN="${BASSOS_RUN:-/run}"
+SHADOW="${BASSOS_SHADOW:-/usr/share/bassos/shadow}"
+SET_HOSTNAME="${BASSOS_HOSTNAME_BIN:-}"
+HOSTNAME_FILE=/proc/sys/kernel/hostname
+MKPASSWD="${BASSOS_MKPASSWD:-mkpasswd}"
+
+hostname_ok() {
+	case "$1" in '' | -* | *- | *[!A-Za-z0-9-]*) return 1 ;; esac
+	[ "${#1}" -le 63 ]
+}
+bool_ok() { [ "$1" = true ] || [ "$1" = false ]; }
+trim() {
+	t=${1#"${1%%[![:space:]]*}"}
+	t=${t%"${t##*[![:space:]]}"}
+}
+
+name=rgb30 mdns=true password=
+while IFS= read -r line || [ -n "$line" ]; do
+	trim "$line"
+	case "$t" in '' | '#'*) continue ;; *=*) line=$t ;; *) continue ;; esac
+	trim "${line%%=*}"
+	key=$t
+	value=${line#*=}
+	# A password may hold a #.
+	[ "$key" = ssh_password ] || value=${value%%#*}
+	trim "$value"
+	value=$t
+	case "$key" in
+	hostname) name=rgb30; hostname_ok "$value" && name=$value ;;
+	mdns) mdns=true; bool_ok "$value" && mdns=$value ;;
+	ssh_password) password=$value ;;
+	esac
+done < "$CONF"
+
+[ -d "$RUN" ] || mkdir -p "$RUN"
+echo "$name" > "$RUN/hostname"
+{
+	echo "127.0.0.1	localhost $name"
+	echo "::1	localhost"
+} > "$RUN/hosts"
+printf 'hostname=%s\nmdns=%s\n' "$name" "$mdns" > "$RUN/bassos.conf"
+if [ -n "$SET_HOSTNAME" ]; then
+	"$SET_HOSTNAME" "$name" || :
+else
+	echo "$name" 2>/dev/null > "$HOSTNAME_FILE" || :
+fi
+
+umask 077
+if [ -n "$password" ]; then
+	# On stdin, so the password is in nobody's list of processes.
+	hash=$(printf '%s\n' "$password" | "$MKPASSWD" -m sha512 -P 0) || hash=
+	# A password that could not be set closes the login.
+	case "$hash" in '$6$'*) ;; *) echo "bassos-config: could not hash the password; no password login" >&2; hash='*' ;; esac
+	awk -F: -v OFS=: -v h="$hash" '$1 == "root" { $2 = h } { print }' "$SHADOW" > "$RUN/shadow.new"
+else
+	while IFS= read -r line || [ -n "$line" ]; do
+		printf '%s\n' "$line"
+	done < "$SHADOW" > "$RUN/shadow.new"
+fi
+unset password hash
+mv -f "$RUN/shadow.new" "$RUN/shadow"

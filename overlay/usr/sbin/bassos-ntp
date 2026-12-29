@@ -1,0 +1,78 @@
+#!/bin/sh
+#   bassos-ntp run    network time for as long as /data/ntp-enabled says yes
+#   bassos-ntp stop
+# ntpd calls it with the other arguments (its -S option).
+set -u
+STATE="${BASSOS_NTP_STATE_FILE:-/data/ntp-enabled}"
+SYNCED="${BASSOS_NTP_SYNC_FILE:-/run/bassos-ntp-synchronized}"
+LOCK="${BASSOS_NTP_LOCK:-/run/bassos-ntp.lock}"
+PIDF="${BASSOS_NTP_PID:-/run/bassos-ntp.pid}"
+NTPD="${BASSOS_NTPD:-/usr/sbin/ntpd}"
+SERVERS="${BASSOS_NTP_SERVERS:-0.pool.ntp.org 1.pool.ntp.org 2.pool.ntp.org}"
+ROUTES="${BASSOS_NTP_ROUTES:-/proc/net/route}"
+RESOLV="${BASSOS_NTP_RESOLV:-/etc/resolv.conf}"
+SELF="$(command -v "$0" 2>/dev/null || echo "$0")"
+
+enabled() {
+	v=
+	[ ! -s "$STATE" ] || IFS= read -r v < "$STATE" 2>/dev/null
+	[ "$v" = yes ]
+}
+
+online() {
+	route=
+	while read -r _ dest _ _ _ _ _ mask _; do
+		[ "$dest$mask" != 0000000000000000 ] || route=1
+	done 2>/dev/null < "$ROUTES"
+	[ -n "$route" ] && grep -qs '^[[:space:]]*nameserver[[:space:]]' "$RESOLV"
+}
+
+run() {
+	enabled || return 0
+	exec 9>"$LOCK"
+	flock -n 9 || return 0
+	echo "$$" > "$PIDF"
+	child=
+	trap '[ -z "$child" ] || kill "$child" 2>/dev/null; rm -f "$PIDF" "$SYNCED"; exit 0' HUP INT TERM
+	while enabled; do
+		if online; then
+			set -- -n -S "$SELF"
+			for s in $SERVERS; do set -- "$@" -p "$s"; done
+			"$NTPD" "$@" 9>&- &
+			child=$!
+			wait "$child"
+			child=
+		fi
+		# In the background, so that a signal ends the wait.
+		sleep 5 9>&- &
+		child=$!
+		wait "$child"
+		child=
+	done
+	rm -f "$PIDF"
+}
+
+stop() {
+	# The pid only counts while its lock is held.
+	if [ -s "$PIDF" ] && ! flock -n "$LOCK" true 2>/dev/null; then
+		read -r pid < "$PIDF" && kill "$pid" 2>/dev/null
+		n=0
+		while [ "$n" -lt 20 ] && ! flock -n "$LOCK" true 2>/dev/null; do
+			sleep 0.05
+			n=$((n + 1))
+		done
+	fi
+	rm -f "$SYNCED"
+}
+
+case "${1:-run}" in
+run) run ;;
+stop) stop ;;
+step | stratum | periodic)
+	date +%s > "$SYNCED.$$" && mv -f "$SYNCED.$$" "$SYNCED"
+	hwclock -u -w 2>/dev/null
+	exit 0
+	;;
+unsync) rm -f "$SYNCED" ;;
+*) echo "usage: bassos-ntp [run|stop]" >&2; exit 2 ;;
+esac

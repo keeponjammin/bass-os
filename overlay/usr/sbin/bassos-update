@@ -1,0 +1,619 @@
+#!/bin/sh
+# System updates. The card has two root slots; an update goes into the one that is
+# not running, is read back and checked, and then extlinux.conf is rewritten to
+# boot it. It is on trial until a frontend runs on it: after three starts without,
+# the old slot comes back.
+#   bassos-update apply        install a *.bassupd from the card (rcS)
+#   bassos-update boot-check   count the starts of a trial (rcS)
+#   bassos-update confirm      end the trial (frontend-session)
+#   bassos-update status       the slots, and what is on the card
+#   bassos-update check        "running: VERSION" and "available: VERSION SIZE" or
+#                              "available: none"; exit 0 when there is one, 1 when
+#                              not, 2 with "trouble: WHY"
+#   bassos-update fetch        the same and the download, with "progress: BYTES
+#                              SIZE" lines and "ready: FILE" at the end
+# check and fetch take --token FILE, a GitHub token for a private repository.
+
+SHARE="${BASSOS_SHARE:-/usr/share/bassos}"
+. "$SHARE/slots.sh"
+. "$SHARE/lib.sh"
+RELEASE="${BASSOS_RELEASE_FILE:-/etc/bassos-release}"
+card_root
+CARD="${BASSOS_CARD_DIR:-$CARD_ROOT}"
+API="${BASSOS_UPDATE_API:-https://api.github.com}"
+STATE_DIR="${BASSOS_UPDATE_STATE:-/data/update}"
+STATE="$STATE_DIR/state"
+# "SHA-256 version build" of every root this card has installed: none goes twice.
+HISTORY="$STATE_DIR/history"
+REBOOT="${BASSOS_REBOOT:-reboot}"
+BOOTFS_DEV="${SLOT_DISK}${SLOT_SEP}3"
+BOOTFS="${BASSOS_BOOTFS_DIR:-/run/bassos-bootfs}"
+BOOTFS_MOUNTED=0
+FORMAT=bassos-rgb30-update/1
+FORMAT_DELTA=bassos-rgb30-update/2
+MAX_TRIAL_BOOTS=3
+# Where the bar on the screen is after each step.
+WRITE_TO=60
+VERIFY_TO=92
+BOOT_FILES_TO=96
+COMMIT_STAGE=98
+
+if [ "${1:-apply}" = boot-check ]; then
+	log_early
+else
+	log_card
+fi
+update_log() { log "update: $*"; }
+
+splash() { pill "$@"; }
+
+field() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n1; }
+
+hex64() {
+	[ "${#1}" -eq 64 ] || return 1
+	case "$1" in *[!0-9a-f]*) return 1 ;; esac
+}
+
+load_release() {
+	BASSOS_VERSION= BASSOS_BUILD= BASSOS_TARGET= BASSOS_REPOSITORY=
+	[ ! -r "$RELEASE" ] || . "$RELEASE"
+}
+
+drop_caches() {
+	sync
+	( echo 3 > /proc/sys/vm/drop_caches ) 2>/dev/null || true
+}
+
+mount_bootfs() {
+	[ -z "${BASSOS_BOOTFS_DIR:-}" ] || return 0
+	[ "$BOOTFS_MOUNTED" -eq 0 ] || return 0
+	mkdir -p "$BOOTFS"
+	mount -t vfat -o rw,noatime "$BOOTFS_DEV" "$BOOTFS" 2>>"$LOG" || return 1
+	BOOTFS_MOUNTED=1
+}
+
+# init restarts once rcS has ended; exit 3 tells rcS to end now.
+restart() {
+	$REBOOT
+	exit 3
+}
+
+cleanup() {
+	[ "$BOOTFS_MOUNTED" -eq 0 ] || { sync; umount "$BOOTFS" 2>/dev/null; }
+	BOOTFS_MOUNTED=0
+	return 0
+}
+
+slot_kernel() {
+	for k in Image Image.gz; do
+		[ -f "$BOOTFS/$1/$k" ] && { echo "$k"; return 0; }
+	done
+	return 1
+}
+
+boot_slot() {
+	kernel="$(slot_kernel "$1")" || { update_log "slot $1 has no kernel on the boot partition"; return 1; }
+	conf="$BOOTFS/extlinux/extlinux.conf"
+	extlinux_conf "$1" "$kernel" > /tmp/.extlinux.new || return 1
+	if [ -f "$conf" ] && [ "$(wc -c < "$conf")" -eq "$(wc -c < /tmp/.extlinux.new)" ]; then
+		dd if=/tmp/.extlinux.new of="$conf" conv=notrunc,fsync status=none 2>>"$LOG" || return 1
+	else
+		mkdir -p "$BOOTFS/extlinux"
+		cp /tmp/.extlinux.new "$conf.new" && sync && mv "$conf.new" "$conf" || return 1
+	fi
+	drop_caches
+	rm -f /tmp/.extlinux.new
+	[ "$(extlinux_slot "$conf")" = "$1" ]
+}
+
+have_payload() {
+	for candidate in "$CARD"/*.bassupd "$CARD"/Frontends/*/*.bassupd; do
+		[ ! -f "$candidate" ] || return 0
+	done
+	return 1
+}
+
+version_newer() {
+	i=1
+	while [ "$i" -le 4 ]; do
+		fa="$(printf "%s" "$1" | cut -d. -f"$i" | tr -cd '0-9')"
+		fb="$(printf "%s" "$2" | cut -d. -f"$i" | tr -cd '0-9')"
+		[ -n "$fa" ] || fa=0
+		[ -n "$fb" ] || fb=0
+		[ "$fa" -gt "$fb" ] && return 0
+		[ "$fa" -lt "$fb" ] && return 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# The SHA-256 of the first $1 bytes of the running slot.
+active_root_sha() {
+	# Kept after the first time: the root is mounted read-only.
+	known="$STATE_DIR/root-$ACTIVE"
+	if [ -f "$known" ]; then
+		read -r k_sha k_size < "$known" 2>/dev/null || k_sha=
+		[ "$k_size" = "$1" ] && hex64 "$k_sha" && { echo "$k_sha"; return 0; }
+	fi
+	part="$(slot_part "$ACTIVE")" || return 1
+	k_sha="$(dd if="$part" bs=1M count=$(($1 / 1048576)) status=none 2>/dev/null | sha256sum | cut -d' ' -f1)"
+	hex64 "$k_sha" || return 1
+	mkdir -p "$STATE_DIR" && printf '%s %s\n' "$k_sha" "$1" > "$known"
+	echo "$k_sha"
+}
+
+# 0: install $1. 1: nothing to do. 2: refused, for EV_REASON.
+evaluate() {
+	EV_VERSION= EV_BUILD= EV_SHA= EV_REASON= EV_SIZE= EV_KERNEL= EV_DELTA= EV_BOOT=payload
+	manifest=/tmp/.bassupd-manifest
+	if ! tar -xOf "$1" manifest > "$manifest" 2>/dev/null || [ ! -s "$manifest" ]; then
+		EV_REASON="not a Bass OS update"; return 2
+	fi
+	EV_VERSION="$(field "$manifest" version)"
+	EV_BUILD="$(field "$manifest" build)"
+	EV_SHA="$(field "$manifest" rootfs-sha256)"
+	EV_SIZE="$(field "$manifest" rootfs-size)"
+	EV_KERNEL="$(field "$manifest" kernel)"
+	EV_KERNEL_SHA="$(field "$manifest" kernel-sha256)"
+	EV_V1_SHA="$(field "$manifest" dtb-v1-sha256)"
+	EV_V2_SHA="$(field "$manifest" dtb-v2-sha256)"
+	ev_format="$(field "$manifest" format)"
+	ev_target="$(field "$manifest" target)"
+	case "$ev_format" in
+	"$FORMAT") ;;
+	"$FORMAT_DELTA")
+		EV_DELTA="$(field "$manifest" delta-from)"
+		EV_BOOT="$(field "$manifest" boot-files)"
+		hex64 "$EV_DELTA" || { EV_REASON="a delta without delta-from"; return 2; }
+		[ "$(field "$manifest" chunk)" = 4096 ] || { EV_REASON="a delta in chunks other than 4096 bytes"; return 2; }
+		case "$EV_BOOT" in
+		payload | base) ;;
+		*) EV_REASON="a delta without boot-files"; return 2 ;;
+		esac
+		;;
+	*) EV_REASON="unsupported update format '$ev_format'"; return 2 ;;
+	esac
+	if [ "$ev_target" != "${BASSOS_TARGET:-rgb30}" ]; then
+		EV_REASON="built for $ev_target, this is ${BASSOS_TARGET:-rgb30}"; return 2
+	fi
+	for sha in "$EV_SHA" "$EV_KERNEL_SHA" "$EV_V1_SHA" "$EV_V2_SHA"; do
+		hex64 "$sha" || { EV_REASON="a SHA-256 in its manifest is missing"; return 2; }
+	done
+	case "$EV_KERNEL" in
+	Image | Image.gz) ;;
+	*) EV_REASON="unknown kernel '$EV_KERNEL'"; return 2 ;;
+	esac
+	case "$EV_SIZE" in
+	'' | *[!0-9]*) EV_REASON="no rootfs-size"; return 2 ;;
+	esac
+	slot_bytes="$(blockdev --getsize64 "$TARGET_PART" 2>/dev/null)"
+	if [ -z "$slot_bytes" ] || [ "$EV_SIZE" -gt "$slot_bytes" ] || [ $((EV_SIZE % 1048576)) -ne 0 ]; then
+		EV_REASON="its root ($EV_SIZE bytes) does not fit slot $TARGET ($slot_bytes bytes)"; return 2
+	fi
+	if version_newer "$EV_VERSION" "${BASSOS_VERSION:-0}"; then
+		:
+	# Another build of the same version, for development.
+	elif [ "$EV_VERSION" = "${BASSOS_VERSION:-}" ] && [ "$EV_BUILD" != "${BASSOS_BUILD:-}" ]; then
+		:
+	else
+		EV_REASON="not newer than the running ${BASSOS_VERSION:-?}"; return 1
+	fi
+	if grep -q "^$EV_SHA " "$HISTORY" 2>/dev/null; then
+		EV_REASON="already installed on this card once"; return 1
+	fi
+	# Last: this may read the whole root.
+	if [ -n "$EV_DELTA" ] && [ "$(active_root_sha "$EV_SIZE")" != "$EV_DELTA" ]; then
+		EV_REASON="a delta from $(field "$manifest" delta-from-version), not from the system in slot $ACTIVE"
+		return 2
+	fi
+	EV_REASON=ready
+	return 0
+}
+
+load_slots() {
+	ACTIVE="$(active_slot)"
+	TARGET="$(slot_other "$ACTIVE")"
+	TARGET_PART="$(slot_part "$TARGET")"
+	[ -b "$TARGET_PART" ]
+}
+
+select_payload() {
+	CHOSEN= REJECTED=0
+	for candidate in "$CARD"/*.bassupd "$CARD"/Frontends/*/*.bassupd; do
+		[ -f "$candidate" ] || continue
+		evaluate "$candidate"; verdict=$?
+		if [ "$verdict" -eq 0 ]; then CHOSEN="$candidate"; return 0; fi
+		[ "$verdict" -eq 1 ] || { update_log "${candidate##*/} refused: $EV_REASON"; REJECTED=1; continue; }
+		if grep -q "^$EV_SHA " "$HISTORY" 2>/dev/null \
+			|| { [ "$EV_VERSION" = "${BASSOS_VERSION:-}" ] && [ "$EV_BUILD" = "${BASSOS_BUILD:-}" ]; }; then
+			rm -f -- "$candidate" 2>>"$LOG" && update_log "${candidate##*/} removed: $EV_REASON"
+		else
+			mv -f -- "$candidate" "$candidate.old" 2>>"$LOG" \
+				&& update_log "${candidate##*/} set aside as .old: $EV_REASON"
+		fi
+	done
+	return 1
+}
+
+# The second time an update fails it is renamed, or it would cost every start a minute.
+failed() {
+	update_log "$* — still booting slot $ACTIVE, nothing changed"
+	tries="$STATE_DIR/failed-$want_sha"
+	n=0
+	[ ! -f "$tries" ] || read -r n < "$tries" 2>/dev/null || n=0
+	case "$n" in '' | *[!0-9]*) n=0 ;; esac
+	n=$((n + 1))
+	if [ "$n" -ge 2 ]; then
+		mv -f -- "$payload" "$payload.failed" 2>>"$LOG" \
+			&& update_log "${payload##*/} failed twice; renamed it ${payload##*/}.failed"
+		rm -f "$tries"
+	else
+		echo "$n" > "$tries"
+	fi
+	splash -1 "UPDATE FAILED"
+	cleanup
+	sleep 3
+	return 1
+}
+
+put_member() {
+	if [ "$EV_BOOT" = base ]; then
+		cp "$BOOTFS/$ACTIVE/$1" "$2" 2>>"$LOG" || return 1
+		return 0
+	fi
+	tar -xOf "$payload" "$1" > "$2" 2>>"$LOG" || return 1
+}
+
+write_full_root() {
+	tar -xOf "$payload" rootfs.img.gz 2>>"$LOG" | gunzip 2>>"$LOG" | {
+		written=0
+		while [ "$written" -lt "$count_mb" ]; do
+			this="$step"
+			[ $((written + this)) -le "$count_mb" ] || this=$((count_mb - written))
+			dd of="$TARGET_PART" bs=1M seek="$written" count="$this" \
+				iflag=fullblock conv=notrunc,fsync status=none 2>>"$LOG" || exit 1
+			written=$((written + this))
+			splash $((WRITE_TO * written / count_mb)) "UPDATING SYSTEM"
+		done
+	}
+}
+
+write_delta_root() {
+	active_part="$(slot_part "$ACTIVE")" || return 1
+	copied=0
+	while [ "$copied" -lt "$count_mb" ]; do
+		this="$step"
+		[ $((copied + this)) -le "$count_mb" ] || this=$((count_mb - copied))
+		dd if="$active_part" of="$TARGET_PART" bs=1M skip="$copied" seek="$copied" count="$this" \
+			conv=notrunc status=none 2>>"$LOG" || return 1
+		copied=$((copied + this))
+		splash $((WRITE_TO * copied / count_mb * 9 / 10)) "UPDATING SYSTEM"
+	done
+	tar -xOf "$payload" rootfs.ranges > /tmp/.bassupd-ranges 2>>"$LOG" || return 1
+	tar -xOf "$payload" rootfs.chunks.gz 2>>"$LOG" | gunzip 2>>"$LOG" | {
+		while read -r first chunks <&3; do
+			dd of="$TARGET_PART" bs=4096 seek="$first" count="$chunks" \
+				iflag=fullblock conv=notrunc status=none 2>>"$LOG" || exit 1
+		done 3< /tmp/.bassupd-ranges
+	} || { rm -f /tmp/.bassupd-ranges; return 1; }
+	rm -f /tmp/.bassupd-ranges
+	sync
+	splash "$WRITE_TO" "UPDATING SYSTEM"
+}
+
+apply() {
+	have_payload || return 0
+	if [ -f "$STATE" ]; then
+		update_log "an update is on trial; the one on the card waits for the next start"
+		return 0
+	fi
+	load_release
+	if ! load_slots; then
+		update_log "an update is on the card, but this card has one root slot: flash Bass OS once"
+		return 0
+	fi
+	select_payload || {
+		[ "$REJECTED" -eq 0 ] || splash -1 "UPDATE REFUSED"
+		return 0
+	}
+	payload="$CHOSEN" version="$EV_VERSION" build="$EV_BUILD" want_sha="$EV_SHA"
+	kernel="$EV_KERNEL"
+	mkdir -p "$STATE_DIR"
+	update_log "installing $version ($build) from ${payload##*/} into slot $TARGET"
+	splash 0 "UPDATING SYSTEM"
+
+	count_mb=$((EV_SIZE / 1048576))
+	step=$((count_mb / 16))
+	[ "$step" -ge 1 ] || step=1
+	rm -f "$STATE_DIR/root-$TARGET"
+	if [ -n "$EV_DELTA" ]; then
+		write_delta_root || { failed "writing the delta into slot $TARGET failed"; return 1; }
+	elif ! write_full_root; then
+		failed "writing slot $TARGET failed"; return 1
+	fi
+	drop_caches
+	got_sha="$({
+		checked=0
+		while [ "$checked" -lt "$count_mb" ]; do
+			this="$step"
+			[ $((checked + this)) -le "$count_mb" ] || this=$((count_mb - checked))
+			dd if="$TARGET_PART" bs=1M skip="$checked" count="$this" status=none 2>/dev/null
+			checked=$((checked + this))
+			splash $((WRITE_TO + (VERIFY_TO - WRITE_TO) * checked / count_mb)) \
+				"UPDATING SYSTEM" >/dev/null 2>&1
+		done
+	} | sha256sum | cut -d' ' -f1)"
+	[ "$got_sha" = "$want_sha" ] || { failed "slot $TARGET reads back as $got_sha, not $want_sha"; return 1; }
+
+	mount_bootfs || { failed "could not mount the boot partition"; return 1; }
+	new="$BOOTFS/$TARGET.new"
+	rm -rf "$new"
+	mkdir -p "$new" || { failed "could not write the boot partition"; return 1; }
+	put_member "$kernel" "$new/$kernel" \
+		&& put_member rk3566-rgb30-v1.dtb "$new/rk3566-rgb30-v1.dtb" \
+		&& put_member rk3566-rgb30-v2.dtb "$new/rk3566-rgb30-v2.dtb" \
+		|| { rm -rf "$new"; failed "could not copy the kernel and device trees"; return 1; }
+	rev=v1 rev_sha="$EV_V1_SHA"
+	# The board revision carries over (rgb30-dtb-check).
+	if cmp -s "$BOOTFS/$ACTIVE/rk3566-rgb30.dtb" "$BOOTFS/$ACTIVE/rk3566-rgb30-v2.dtb"; then
+		rev=v2 rev_sha="$EV_V2_SHA"
+	fi
+	cp "$new/rk3566-rgb30-$rev.dtb" "$new/rk3566-rgb30.dtb" \
+		|| { rm -rf "$new"; failed "could not copy the device tree"; return 1; }
+	drop_caches
+	for check in "$kernel:$EV_KERNEL_SHA" "rk3566-rgb30-v1.dtb:$EV_V1_SHA" \
+		"rk3566-rgb30-v2.dtb:$EV_V2_SHA" "rk3566-rgb30.dtb:$rev_sha"; do
+		f="${check%%:*}" sha="${check#*:}"
+		[ "$(sha256sum < "$new/$f" | cut -d' ' -f1)" = "$sha" ] \
+			|| { rm -rf "$new"; failed "$f reads back wrong from the boot partition"; return 1; }
+	done
+	rm -rf "$BOOTFS/$TARGET" && mv "$new" "$BOOTFS/$TARGET" \
+		|| { failed "could not put slot $TARGET's boot files in place"; return 1; }
+	sync
+	splash "$BOOT_FILES_TO" "UPDATING SYSTEM"
+
+	{
+		# The trial first, so that the new slot finds it.
+		printf "trial=%s\n" "$version"
+		printf "build=%s\n" "$build"
+		printf "slot=%s\n" "$TARGET"
+		printf "attempts=0\n"
+		printf "restore=%s\n" "$ACTIVE"
+		printf "sha=%s\n" "$want_sha"
+	} > "$STATE"
+	sync
+	[ "$(field "$STATE" sha)" = "$want_sha" ] \
+		|| { rm -f "$STATE"; failed "could not write the trial state"; return 1; }
+	if ! boot_slot "$TARGET"; then
+		rm -f "$STATE"
+		boot_slot "$ACTIVE" >/dev/null 2>&1
+		failed "could not switch extlinux.conf to slot $TARGET"; return 1
+	fi
+	printf "%s %s %s\n" "$want_sha" "$version" "$build" >> "$HISTORY"
+	printf '%s %s\n' "$want_sha" "$EV_SIZE" > "$STATE_DIR/root-$TARGET"
+	sync
+	rm -f -- "$payload" "$payload.part" "$STATE_DIR/failed-$want_sha" 2>>"$LOG" \
+		|| update_log "could not remove ${payload##*/}"
+	sync
+	splash "$COMMIT_STAGE" "UPDATING SYSTEM"
+	update_log "$version is in slot $TARGET and checked; restarting into it"
+	cleanup
+	restart
+}
+
+boot_check() {
+	[ -f "$STATE" ] || return 0
+	trial="$(field "$STATE" trial)"
+	slot="$(field "$STATE" slot)"
+	restore="$(field "$STATE" restore)"
+	attempts="$(field "$STATE" attempts)"
+	case "$attempts" in '' | *[!0-9]*) attempts=0 ;; esac
+	if [ "$(active_slot)" != "$slot" ]; then
+		update_log "the trial of ${trial:-an update} in slot $slot ended: slot $(active_slot) booted"
+		rm -f "$STATE"
+		return 0
+	fi
+	attempts=$((attempts + 1))
+	if [ "$attempts" -gt "$MAX_TRIAL_BOOTS" ]; then
+		update_log "${trial:-the update} never started a frontend in $MAX_TRIAL_BOOTS boots: going back to slot $restore"
+		splash -1 "RESTORING SYSTEM"
+		if mount_bootfs && boot_slot "$restore"; then
+			rm -f "$STATE"
+			cleanup
+			restart
+		fi
+		update_log "could not switch back to slot $restore; staying on slot $slot"
+		rm -f "$STATE"
+		cleanup
+		return 1
+	fi
+	sed "s/^attempts=.*/attempts=$attempts/" "$STATE" > "$STATE.new" && mv "$STATE.new" "$STATE"
+	sync -f "$STATE_DIR" 2>/dev/null || sync
+	update_log "trying ${trial:-the update} in slot $slot, start $attempts of $MAX_TRIAL_BOOTS"
+	return 0
+}
+
+confirm() {
+	[ -f "$STATE" ] || return 0
+	[ "$(active_slot)" = "$(field "$STATE" slot)" ] || return 0
+	trial="$(field "$STATE" trial)"
+	rm -f "$STATE"
+	sync -f "$STATE_DIR" 2>/dev/null || sync
+	update_log "update to ${trial:-the new version} confirmed: the frontend started on it"
+	return 0
+}
+
+status() {
+	load_release
+	printf "version: %s (%s)\n" "${BASSOS_VERSION:-unknown}" "${BASSOS_BUILD:-unknown}"
+	have_slots=1
+	if load_slots; then
+		printf "slot:    %s (%s), updates go to %s (%s)\n" "$ACTIVE" "$(slot_part "$ACTIVE")" "$TARGET" "$TARGET_PART"
+	else
+		have_slots=0
+		printf "slot:    %s, and no second root slot on this card\n" "$ACTIVE"
+	fi
+	if [ -f "$STATE" ]; then
+		printf "trial:   %s in slot %s, start %s of %s\n" "$(field "$STATE" trial)" \
+			"$(field "$STATE" slot)" "$(field "$STATE" attempts)" "$MAX_TRIAL_BOOTS"
+	else
+		printf "trial:   none\n"
+	fi
+	any=0
+	for candidate in "$CARD"/*.bassupd "$CARD"/Frontends/*/*.bassupd; do
+		[ -f "$candidate" ] || continue
+		any=1
+		printf "payload: %s\n" "$candidate"
+		if [ "$have_slots" -eq 0 ]; then
+			printf "         cannot apply: this card has one root slot; flash Bass OS once\n"
+			continue
+		fi
+		evaluate "$candidate"; verdict=$?
+		printf "         %s %s (%s)\n" "${BASSOS_TARGET:-rgb30}" "${EV_VERSION:-?}" "${EV_BUILD:-?}"
+		case "$verdict" in
+		0) printf "         WILL APPLY on the next boot\n" ;;
+		1) printf "         skipped: %s\n" "$EV_REASON" ;;
+		*) printf "         rejected: %s\n" "$EV_REASON" ;;
+		esac
+	done
+	[ "$any" -eq 1 ] || printf "payload: none on the card\n"
+	return 0
+}
+
+trouble() {
+	echo "trouble: $1"
+	update_log "looking for a release: $1"
+	rm -rf "$WORK"
+	exit 2
+}
+
+# The token goes in on stdin, so that it is in nobody's list of processes.
+ask() {
+	ask_url=$1 ask_accept=$2
+	shift 2
+	config=
+	[ -z "$TOKEN" ] || config="header = \"Authorization: Bearer $TOKEN\""
+	curl -sSL --proto "=${API%%:*}" --connect-timeout 15 --speed-limit 100 --speed-time 30 \
+		-H "Accept: $ask_accept" -K - "$@" "$ask_url" 2>"$WORK/said" <<-CONFIG
+		$config
+	CONFIG
+}
+
+ask_text() {
+	code="$(ask "$1" "$2" --max-time 60 -o "$3" -w '%{http_code}')" || {
+		cat "$WORK/said" >> "$LOG" 2>/dev/null
+		trouble "no answer from GitHub"
+	}
+	case "$code" in
+	200) ;;
+	401 | 403 | 429) trouble "GitHub refuses ($code)${TOKEN:+: is the token still valid?}" ;;
+	404) trouble "no release to be found" ;;
+	*) trouble "GitHub answers $code" ;;
+	esac
+}
+
+# Enough JSON for the two files read here: every member on a line of its own.
+members() { tr -d '\r\n' < "$1" | tr ',{}[]' '\n\n\n\n\n' | sed 's/^ *//'; }
+member() { sed -n "s/^\"$1\": *\"\{0,1\}\([^\"]*\)\"\{0,1\} *\$/\1/p" | head -n1; }
+
+asset() {
+	id="$(members "$WORK/release" | awk -v want="$1" '
+		match($0, /^"url": *"[^"]*\/releases\/assets\/[0-9]+"/) { id = $0; sub(/"[^"]*$/, "", id); sub(/.*\//, "", id) }
+		/^"name": *"/ { name = $0; sub(/^"name": *"/, "", name); sub(/".*/, "", name); if (name == want && id != "") { print id; exit } }')"
+	[ -n "$id" ] || return 1
+	echo "$API/repos/$BASSOS_REPOSITORY/releases/assets/$id"
+}
+
+look() {
+	load_release
+	[ -n "${BASSOS_REPOSITORY:-}" ] || trouble "this system does not say where its releases are"
+	echo "running: ${BASSOS_VERSION:-unknown}"
+	ask_text "$API/repos/$BASSOS_REPOSITORY/releases/latest" application/vnd.github+json "$WORK/release"
+	list="$(asset bassos.json)" || trouble "the newest release has no list"
+	ask_text "$list" application/octet-stream "$WORK/list"
+	NEW_VERSION="$(members "$WORK/list" | member version)"
+	# The full update comes before its deltas.
+	members "$WORK/list" | sed -n "/^\"${BASSOS_TARGET:-rgb30}\":/,/^\"deltas\":/p" > "$WORK/file"
+	NEW_NAME="$(member name < "$WORK/file")" NEW_SIZE="$(member size < "$WORK/file")"
+	NEW_SHA="$(member sha256 < "$WORK/file")"
+	case "$NEW_VERSION" in '' | *[!0-9.]*) trouble "the release's list has no version" ;; esac
+	case "$NEW_SIZE" in '' | *[!0-9]*) trouble "the release's list has no size" ;; esac
+	hex64 "$NEW_SHA" || trouble "the release's list has no SHA-256"
+	case "$NEW_NAME" in .* | *[!A-Za-z0-9._-]*) trouble "the release's file has an odd name" ;; *.bassupd) ;; *) trouble "the release has no update" ;; esac
+	version_newer "$NEW_VERSION" "${BASSOS_VERSION:-0}" || {
+		echo "available: none"
+		return 1
+	}
+	NEW_URL="$(asset "$NEW_NAME")" || trouble "the release is not complete"
+	echo "available: $NEW_VERSION $NEW_SIZE"
+}
+
+bytes() { [ -f "$1" ] && wc -c < "$1" || echo 0; }
+
+fetch() {
+	file="$CARD/$NEW_NAME" part="$CARD/$NEW_NAME.part"
+	if [ ! -f "$file" ]; then
+		for old in "$CARD"/bassos-rgb30-*.bassupd.part; do
+			[ "$old" = "$part" ] || rm -f -- "$old"
+		done
+		have="$(bytes "$part")"
+		[ "$have" -le "$NEW_SIZE" ] || { rm -f -- "$part"; have=0; }
+		free="$(df -k "$CARD" | awk 'END { print $(NF - 2) }')"
+		[ $((${free:-0} * 1024)) -gt $((NEW_SIZE - have)) ] || trouble "not enough room on the card"
+		if [ "$have" -lt "$NEW_SIZE" ]; then
+			ask "$NEW_URL" application/octet-stream -f -C - -o "$part" &
+			getting=$!
+			trap 'kill "$getting" 2>/dev/null; rm -rf "$WORK"; exit 2' HUP INT TERM
+			while kill -0 "$getting" 2>/dev/null; do
+				echo "progress: $(bytes "$part") $NEW_SIZE"
+				sleep 1
+			done
+			wait "$getting" || {
+				cat "$WORK/said" >> "$LOG" 2>/dev/null
+				trouble "the download stopped; the next one goes on from there"
+			}
+		fi
+		echo "progress: $(bytes "$part") $NEW_SIZE"
+		sync
+		[ "$(sha256sum < "$part" | cut -d' ' -f1)" = "$NEW_SHA" ] \
+			|| { rm -f -- "$part"; trouble "the download is damaged"; }
+		mv -f -- "$part" "$file" || trouble "could not write to the card"
+		sync
+	fi
+	load_slots || trouble "this card has one root slot: flash Bass OS once"
+	evaluate "$file" || {
+		rm -f -- "$file"
+		trouble "this system will not take it: $EV_REASON"
+	}
+	update_log "$NEW_NAME is on the card; the next start installs it"
+	echo "ready: $file"
+}
+
+newer() {
+	what=$1 TOKEN=
+	shift
+	if [ "$#" = 2 ] && [ "$1" = --token ]; then
+		{ read -r TOKEN _ < "$2"; } 2>/dev/null
+		TOKEN="$(printf '%s' "$TOKEN" | tr -cd 'A-Za-z0-9_.-')"
+	elif [ "$#" != 0 ]; then
+		usage
+	fi
+	WORK="$(mktemp -d /tmp/bassos-update.XXXXXX)" || exit 2
+	look || { rm -rf "$WORK"; return 1; }
+	[ "$what" = check ] || fetch
+	rm -rf "$WORK"
+}
+
+usage() {
+	echo "usage: bassos-update [apply|boot-check|confirm|status] | check|fetch [--token FILE]" >&2
+	exit 2
+}
+
+case "${1:-apply}" in
+apply) apply ;;
+check | fetch) newer "$@" ;;
+boot-check) boot_check ;;
+confirm) confirm ;;
+status) status ;;
+*) usage ;;
+esac

@@ -1,0 +1,32 @@
+From: Bass OS <bassos@localhost>
+Date: Fri, 11 Dec 2026 00:00:01 +0000
+Subject: [PATCH] core/adbd/adb.c: no adb over TCP
+
+When the USB gadget is missing, this adb_main() starts a TCP transport on
+port 5555 on every interface. Together with 0100 that is a root shell, no
+password asked, for anything on the same network. Drop the fallback: adbd
+serves USB FunctionFS or nothing. The local smartsocket (127.0.0.1:5037) is
+untouched.
+---
+diff --git a/core/adbd/adb.c b/core/adbd/adb.c
+index 67504e7..1dbc351 100644
+--- a/core/adbd/adb.c
++++ b/core/adbd/adb.c
+@@ -1329,11 +1329,10 @@ int adb_main(int is_daemon, int server_port)
+         // listen on TCP port specified by service.adb.tcp.port property
+     //    local_init(port);
+     //} else 
+-    if (!usb) {
+-        printf("Using USB\n");
+-        // listen on default port
+-        local_init(DEFAULT_ADB_LOCAL_TRANSPORT_PORT);
+-    }
++    /* Bass OS: USB only. Without FunctionFS there is no
++     * transport at all, rather than port 5555 on every
++     * interface with a root shell behind it.
++     */
+ 
+     D("adb_main(): pre init_jdwp()\n");
+     init_jdwp();
+-- 
+2.47.0

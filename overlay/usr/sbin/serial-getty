@@ -1,0 +1,4 @@
+#!/bin/sh
+# Without the port: sleep, or init starts this again every second.
+[ -c /dev/ttyFIQ0 ] || exec /bin/sleep 2147483647
+exec /sbin/getty -L ttyFIQ0 1500000 vt100

@@ -1,0 +1,6 @@
+::sysinit:/etc/init.d/rcS
+::respawn:/usr/sbin/frontend-session
+::respawn:/usr/sbin/serial-getty
+::restart:/sbin/init
+::ctrlaltdel:/sbin/reboot
+::shutdown:/etc/init.d/rcK

@@ -1,0 +1,30 @@
+#!/bin/sh
+# Called by udhcpc.
+RESOLV="${BASSOS_RESOLV:-/run/resolv.conf}"
+MDNS="${BASSOS_MDNS:-/usr/sbin/bassos-mdns}"
+cidr="$ip/${mask:-24}"
+
+if [ "$1" = deconfig ]; then
+	ip -4 addr flush dev "$interface" 2>/dev/null
+	ip link set dev "$interface" up 2>/dev/null
+elif [ "$1" = bound ] || [ "$1" = renew ]; then
+	# Flushing an address that stays the same would drop the default route.
+	ip -4 addr show dev "$interface" 2>/dev/null | grep -q " inet $cidr " || {
+		ip -4 addr flush dev "$interface" 2>/dev/null
+		ip addr add "$cidr" ${broadcast:+broadcast "$broadcast"} dev "$interface"
+	}
+	gw="${router%% *}"
+	[ -z "$gw" ] || ip route replace default via "$gw" dev "$interface"
+	tmp="$RESOLV.$$"
+	{
+		[ -z "$domain" ] || echo "search $domain"
+		for server in $dns; do echo "nameserver $server"; done
+	} > "$tmp" && mv -f "$tmp" "$RESOLV"
+else
+	exit 0
+fi
+
+if [ "$interface" = wlan0 ] && [ -x "$MDNS" ]; then
+	"$MDNS" </dev/null >/dev/null 2>&1 &
+fi
+exit 0

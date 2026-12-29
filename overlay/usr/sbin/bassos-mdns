@@ -1,0 +1,15 @@
+#!/bin/sh
+# Runs avahi-daemon while wlan0 has an address, unless bassos.conf says mdns=false.
+CONF="${BASSOS_MDNS_CONF:-/run/bassos.conf}"
+LOCK="${BASSOS_MDNS_LOCK:-/run/bassos-mdns.lock}"
+AVAHI="${BASSOS_AVAHI:-/usr/sbin/avahi-daemon}"
+[ -x "$AVAHI" ] || exit 0
+
+exec 9>"$LOCK"
+flock 9 || exit 1
+# 9>&-: avahi must not keep the lock.
+if ! grep -qx 'mdns=false' "$CONF" 2>/dev/null && ip -4 addr show dev wlan0 2>/dev/null | grep -q ' inet '; then
+	"$AVAHI" --check 9>&- 2>/dev/null || "$AVAHI" --daemonize --no-drop-root --no-proc-title 9>&-
+else
+	! "$AVAHI" --check 9>&- 2>/dev/null || "$AVAHI" --kill 9>&-
+fi

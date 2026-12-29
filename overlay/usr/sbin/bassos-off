@@ -1,0 +1,18 @@
+#!/bin/sh
+# Switches the RGB30 off, or to the charging screen with a cable in it. The
+# frontend ends itself after calling this.
+SYS="${BASSOS_SYS:-/sys}"
+CHARGING="${BASSOS_CHARGING:-/run/bassos-charging}"
+OFF="${BASSOS_POWEROFF:-/sbin/poweroff}"
+
+if [ -x "${BASSOS_CHARGE:-/usr/bin/bassos-charge}" ]; then
+	for f in "$SYS"/class/power_supply/*/online; do
+		online=
+		{ read -r online < "$f"; } 2>/dev/null
+		case "$online" in
+		'' | 0) ;;
+		*) : > "$CHARGING" && exit 0 ;;
+		esac
+	done
+fi
+exec "$OFF"

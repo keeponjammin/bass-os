@@ -1,0 +1,6 @@
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PS1='\h:\w\$ '
+export TERM=${TERM:-vt100}
+export LANG=C.UTF-8
+export PLATFORM=rk3566
+[ ! -r /etc/bassos-release ] || { set -a; . /etc/bassos-release; set +a; }

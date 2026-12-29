@@ -1,0 +1,38 @@
+#!/bin/sh
+# bassos-boost on    the CPU, GPU and memory at full speed, for the start
+# bassos-boost off   each back on the governor it had
+SYS="${BASSOS_SYS:-/sys}"
+SAVED="${BASSOS_BOOST_SAVED:-/run/bassos-boost}"
+DISK="${BASSOS_DISK:-/dev/mmcblk1}"
+READ_AHEAD_KB="${BASSOS_READ_AHEAD_KB:-512}"
+
+governors() {
+	for g in "$SYS"/devices/system/cpu/cpufreq/policy*/scaling_governor \
+		"$SYS"/class/devfreq/dmc/governor "$SYS"/class/devfreq/*.gpu/governor; do
+		[ -w "$g" ] && echo "$g"
+	done
+}
+
+case "${1:-}" in
+on)
+	[ ! -e "$SAVED" ] || exit 0
+	for g in $(governors); do
+		read -r was < "$g" || continue
+		echo "$g $was"
+		echo performance > "$g" 2>/dev/null
+	done > "$SAVED.new"
+	mv -f "$SAVED.new" "$SAVED"
+	;;
+off)
+	# Whoever gets to move the file away puts the governors back.
+	if mv -f "$SAVED" "$SAVED.off" 2>/dev/null; then
+		while read -r g was; do
+			echo "$was" > "$g" 2>/dev/null
+		done < "$SAVED.off"
+		rm -f "$SAVED.off"
+	fi
+	echo "$READ_AHEAD_KB" > "$SYS/block/${DISK#/dev/}/queue/read_ahead_kb" 2>/dev/null
+	;;
+*) echo "usage: bassos-boost on|off" >&2; exit 2 ;;
+esac
+exit 0

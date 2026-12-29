@@ -1,0 +1,72 @@
+#!/bin/sh
+# The first start of a new card: grows the games partition to the end of the card
+# and formats it. Never a partition that was grown before: the mark in $PENDING
+# tells a first start that was cut short.
+
+DISK="${BASSOS_DISK:-/dev/mmcblk1}"
+# In sectors. The partition in the image has 131072.
+NEW_MOST=262144
+CARD="${BASSOS_CARD:-${DISK}p6}"
+PENDING="${BASSOS_PENDING:-/data/expand-storage-pending}"
+README=/usr/share/bassos/card-readme.txt
+CONF=/usr/share/bassos/bassos.conf
+. "${BASSOS_SHARE:-/usr/share/bassos}/lib.sh"
+log_early
+
+if [ ! -b "$CARD" ]; then
+	log "no $CARD"
+	exit 0
+fi
+GPTGROW="${BASSOS_GPTGROW:-/usr/sbin/gptgrow}"
+if [ ! -x "$GPTGROW" ]; then
+	log "no gptgrow"
+	exit 0
+fi
+
+cut_short=1
+if [ ! -e "$PENDING" ]; then
+	cut_short=0
+	sectors="$(blockdev --getsz "$CARD" 2>/dev/null)"
+	if [ "${sectors:-$NEW_MOST}" -ge "$NEW_MOST" ]; then
+		log "the games partition was in use before (${sectors:-?} sectors); leaving it as it is"
+		exit 0
+	fi
+	: > "$PENDING"
+	sync
+fi
+
+said=$("$GPTGROW" "$DISK" 2>&1)
+status=$?
+if [ "$status" = 0 ]; then
+	[ -z "$said" ] || printf '%s\n' "$said" >> "$LOG" 2>/dev/null
+elif [ "$status" = 1 ]; then
+	[ "$cut_short" = 1 ] || { rm -f "$PENDING"; sync; exit 0; }
+	log "finishing a first boot that was cut short"
+else
+	[ -z "$said" ] || printf '%s\n' "$said" >> "$LOG" 2>/dev/null
+	log "gptgrow failed (exit $status); leaving it untouched"
+	[ "$cut_short" = 1 ] || { rm -f "$PENDING"; sync; }
+	exit 1
+fi
+pill 45 "EXPANDING STORAGE"
+{ partprobe "$DISK" || blockdev --rereadpt "$DISK"; } >> "$LOG" 2>&1 || :
+
+mkfs.vfat -F 32 -n BASSOS "$CARD" >> "$LOG" 2>&1 || {
+	log "mkfs.vfat failed; leaving it as it is"
+	exit 1
+}
+
+mnt=/tmp/.cardnew
+mkdir -p "$mnt"
+done=
+if mount -t vfat -o rw "$CARD" "$mnt" 2>/dev/null; then
+	done=1
+	[ ! -f "$README" ] || cp "$README" "$mnt/README.txt"
+	[ ! -f "$CONF" ] || cp "$CONF" "$mnt/bassos.conf"
+	mkdir -p "$mnt/System" "$mnt/Frontends" "$mnt/Games"
+	sync
+	umount "$mnt" 2>/dev/null
+fi
+[ -z "$done" ] || { rm -f "$PENDING"; sync; }
+
+log "storage expanded to fill the card; a frontend can be put on it now"

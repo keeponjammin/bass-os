@@ -1,0 +1,27 @@
+From: Bass OS <bassos@localhost>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] core/adbd/adb.c: keep root for adb shells
+
+The image has a single account that logs in, root, which SSH uses as well.
+adbd would switch to Android's shell user (uid 2000), which has no entry in
+/etc/passwd here. should_drop_privileges() now says no outright, so the
+choice no longer depends on ALLOW_ADBD_ROOT in the makefile.
+---
+diff --git a/core/adbd/adb.c b/core/adbd/adb.c
+index 10f420b..67504e7 100644
+--- a/core/adbd/adb.c
++++ b/core/adbd/adb.c
+@@ -1166,6 +1166,11 @@ void build_local_name(char* target_str, size_t target_size, int server_port)
+ 
+ #if !ADB_HOST
+ static int should_drop_privileges() {
++    /* Bass OS has no uid 2000 to switch to; adb shells
++     * run as root, like SSH sessions do. Decided here so
++     * no compile flag can change it.
++     */
++    return 0;
+ #ifndef ALLOW_ADBD_ROOT
+     return 1;
+ #else /* ALLOW_ADBD_ROOT */
+-- 
+2.47.0
